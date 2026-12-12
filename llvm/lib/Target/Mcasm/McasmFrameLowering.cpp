@@ -8,8 +8,6 @@
 //
 // This file contains the Mcasm implementation of TargetFrameLowering.
 //
-// MCASM NOTE: Minimal stub implementation for mcasm backend.
-//
 //===----------------------------------------------------------------------===//
 
 #include "McasmFrameLowering.h"
@@ -30,22 +28,26 @@
 
 using namespace llvm;
 
-static int64_t normalizeFrameOffset(int64_t Offset) {
-  if (Offset > std::numeric_limits<int32_t>::max())
-    return static_cast<int32_t>(Offset);
-  return Offset;
+// PEI includes negative fixed objects (the varargs register save area) in
+// the final stack size. Count that space once and keep FI offsets signed.
+static uint64_t getMcasmFrameSize(const MachineFunction &MF) {
+  const auto &MFI = MF.getFrameInfo();
+  return alignTo(MFI.getStackSize(), std::max(Align(4), MFI.getMaxAlign()));
 }
 
-static uint64_t getMcasmFrameSize(const MachineFunction &MF) {
-  const MachineFrameInfo &MFI = MF.getFrameInfo();
-  int64_t ExtraFixedArea = 0;
-  for (int I = MFI.getObjectIndexBegin(); I != 0; ++I) {
-    if (!MFI.isFixedObjectIndex(I))
-      continue;
-    int64_t Offset = normalizeFrameOffset(MFI.getObjectOffset(I));
-    ExtraFixedArea = std::max<int64_t>(ExtraFixedArea, -Offset);
-  }
-  return MFI.getStackSize() + ExtraFixedArea;
+// x15 points to a stable save area below the fixed frame. With over-aligned
+// locals x14 points to the next aligned address after the two saved registers.
+// Negative fixed objects (va_start) and incoming arguments stay relative to
+// the original stack top, even when realignment introduces a gap.
+static unsigned framePrefixSlots(const MachineFrameInfo &MFI) {
+  if (MFI.getMaxAlign() > Align(4))
+    return 2 + (MFI.getMaxAlign().value() / 4 - 1);
+  return MFI.hasVarSizedObjects() ? 1 : 0;
+}
+
+static MachineInstrBuilder &atSP(MachineInstrBuilder &MI, int64_t Disp) {
+  MI.addReg(Mcasm::rsp).addImm(1).addReg(0).addImm(Disp).addReg(0);
+  return MI;
 }
 
 McasmFrameLowering::McasmFrameLowering(const McasmSubtarget &STI)
@@ -56,7 +58,8 @@ void McasmFrameLowering::emitPrologue(MachineFunction &MF,
                                       MachineBasicBlock &MBB) const {
   MCASM_DEBUG_LOG("DEBUG emitPrologue: function=%s\n", MF.getName().str().c_str());
   MachineFrameInfo &MFI = MF.getFrameInfo();
-  uint64_t StackSize = getMcasmFrameSize(MF);
+  unsigned Prefix = framePrefixSlots(MFI);
+  uint64_t StackSize = getMcasmFrameSize(MF) + 4 * Prefix;
   if (StackSize == 0) {
     MCASM_DEBUG_LOG("DEBUG emitPrologue: empty frame\n");
     return;
@@ -69,8 +72,30 @@ void McasmFrameLowering::emitPrologue(MachineFunction &MF,
 
   BuildMI(MBB, InsertPt, DL, TII.get(Mcasm::SUB32ri), Mcasm::rsp)
       .addReg(Mcasm::rsp)
-      .addImm(StackSize)
+      .addImm(StackSize / 4)
       .setMIFlag(MachineInstr::FrameSetup);
+  if (Prefix) {
+    auto Save = [&](Register Reg, unsigned Slot) {
+      auto MI = BuildMI(MBB, InsertPt, DL, TII.get(Mcasm::MOV32mr));
+      atSP(MI, Slot).addReg(Reg).setMIFlag(MachineInstr::FrameSetup);
+    };
+    Save(Mcasm::x15, 0);
+    BuildMI(MBB, InsertPt, DL, TII.get(Mcasm::MOV32rr), Mcasm::x15)
+        .addReg(Mcasm::rsp).setMIFlag(MachineInstr::FrameSetup);
+    if (Prefix > 1) {
+      Save(Mcasm::x14, 1);
+      unsigned AlignSlots = MFI.getMaxAlign().value() / 4;
+      BuildMI(MBB, InsertPt, DL, TII.get(Mcasm::MOV32rr), Mcasm::x14)
+          .addReg(Mcasm::rsp).setMIFlag(MachineInstr::FrameSetup);
+      auto Adjust = [&](unsigned Opcode, unsigned N) {
+        BuildMI(MBB, InsertPt, DL, TII.get(Opcode), Mcasm::x14)
+            .addReg(Mcasm::x14).addImm(N).setMIFlag(MachineInstr::FrameSetup);
+      };
+      Adjust(Mcasm::ADD32ri, Prefix);
+      Adjust(Mcasm::DIV32ri, AlignSlots);
+      Adjust(Mcasm::MUL32ri, AlignSlots);
+    }
+  }
   MCASM_DEBUG_LOG("DEBUG emitPrologue: completed\n");
 }
 
@@ -78,7 +103,8 @@ void McasmFrameLowering::emitEpilogue(MachineFunction &MF,
                                       MachineBasicBlock &MBB) const {
   MCASM_DEBUG_LOG("DEBUG emitEpilogue: function=%s\n", MF.getName().str().c_str());
   MachineFrameInfo &MFI = MF.getFrameInfo();
-  uint64_t StackSize = getMcasmFrameSize(MF);
+  unsigned Prefix = framePrefixSlots(MFI);
+  uint64_t StackSize = getMcasmFrameSize(MF) + 4 * Prefix;
   if (StackSize == 0) {
     MCASM_DEBUG_LOG("DEBUG emitEpilogue: empty frame\n");
     return;
@@ -89,9 +115,20 @@ void McasmFrameLowering::emitEpilogue(MachineFunction &MF,
   if (InsertPt != MBB.end())
     DL = InsertPt->getDebugLoc();
 
+  if (Prefix) {
+    BuildMI(MBB, InsertPt, DL, TII.get(Mcasm::MOV32rr), Mcasm::rsp)
+        .addReg(Mcasm::x15).setMIFlag(MachineInstr::FrameDestroy);
+    auto Restore = [&](Register Reg, unsigned Slot) {
+      auto MI = BuildMI(MBB, InsertPt, DL, TII.get(Mcasm::MOV32rm), Reg);
+      atSP(MI, Slot).setMIFlag(MachineInstr::FrameDestroy);
+    };
+    if (Prefix > 1)
+      Restore(Mcasm::x14, 1);
+    Restore(Mcasm::x15, 0);
+  }
   BuildMI(MBB, InsertPt, DL, TII.get(Mcasm::ADD32ri), Mcasm::rsp)
       .addReg(Mcasm::rsp)
-      .addImm(StackSize)
+      .addImm(StackSize / 4)
       .setMIFlag(MachineInstr::FrameDestroy);
   MCASM_DEBUG_LOG("DEBUG emitEpilogue: completed\n");
 }
@@ -101,16 +138,18 @@ bool McasmFrameLowering::needsFrameIndexResolution(const MachineFunction &MF) co
 }
 
 bool McasmFrameLowering::hasFPImpl(const MachineFunction &MF) const {
-  return false;  // Mcasm doesn't use frame pointer for now
+  return framePrefixSlots(MF.getFrameInfo()) != 0;
 }
 
 StackOffset McasmFrameLowering::getFrameIndexReference(
     const MachineFunction &MF, int FI, Register &FrameReg) const {
-  FrameReg = Mcasm::rsp;
-  const MachineFrameInfo &MFI = MF.getFrameInfo();
-  int64_t ByteOffset =
-      normalizeFrameOffset(MFI.getObjectOffset(FI)) - getOffsetOfLocalArea();
-  return StackOffset::getFixed(ByteOffset + getMcasmFrameSize(MF));
+  const auto &MFI = MF.getFrameInfo();
+  unsigned Prefix = framePrefixSlots(MFI);
+  bool AlignedLocal = Prefix > 1 && !MFI.isFixedObjectIndex(FI);
+  FrameReg = AlignedLocal ? Mcasm::x14 : (Prefix ? Mcasm::x15 : Mcasm::rsp);
+  int64_t Offset = MFI.getObjectOffset(FI) - getOffsetOfLocalArea();
+  Offset += getMcasmFrameSize(MF);
+  return StackOffset::getFixed(Offset + (AlignedLocal ? 0 : 4 * Prefix));
 }
 
 MachineBasicBlock::iterator McasmFrameLowering::eliminateCallFramePseudoInstr(
@@ -130,7 +169,7 @@ MachineBasicBlock::iterator McasmFrameLowering::eliminateCallFramePseudoInstr(
             : MachineInstr::FrameDestroy;
     BuildMI(MBB, MI, MI->getDebugLoc(), TII.get(Opc), Mcasm::rsp)
         .addReg(Mcasm::rsp)
-        .addImm(Amount)
+        .addImm(alignTo(Amount, 4) / 4)
         .setMIFlag(Flag);
   }
   return MBB.erase(MI);
@@ -163,7 +202,7 @@ bool McasmFrameLowering::restoreCalleeSavedRegisters(
 
 bool McasmFrameLowering::hasReservedCallFrame(const MachineFunction &MF) const {
   // Return true if we always reserve space for the call frame
-  return !MF.getFrameInfo().hasVarSizedObjects();
+  return !hasFP(MF);
 }
 
 bool McasmFrameLowering::canSimplifyCallFramePseudos(

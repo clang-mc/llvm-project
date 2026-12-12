@@ -13,6 +13,7 @@
 
 #include "McasmTargetObjectFile.h"
 #include "llvm/ADT/SmallString.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/GlobalValue.h"
 #include "llvm/IR/Mangler.h"
@@ -69,17 +70,14 @@ bool llvm::shouldAnonymizeMcasmStaticData(const GlobalValue *GV) {
 }
 
 static std::string sanitizeMcasmDataSymbolName(StringRef RawName) {
-  SmallString<128> NameStr;
-  if (!RawName.empty() && RawName[0] == '.')
-    NameStr = RawName.substr(1);
-  else
-    NameStr = RawName;
-
-  for (char &C : NameStr) {
-    if (C == '.')
-      C = '_';
-  }
-  return std::string(NameStr);
+  // Stripping dots merged .str, str and LLVM-generated private constants.
+  // Escape the prefix itself too, so a C identifier cannot alias an encoding.
+  constexpr StringLiteral Prefix("__mcasm_data_");
+  if (RawName.starts_with(Prefix) || RawName.empty() ||
+      isDigit(RawName.front()) ||
+      !llvm::all_of(RawName, [](char C) { return isAlnum(C) || C == '_'; }))
+    return (Twine(Prefix) + toHex(RawName, true)).str();
+  return RawName.str();
 }
 
 static std::string createHiddenStaticSymbolName() {

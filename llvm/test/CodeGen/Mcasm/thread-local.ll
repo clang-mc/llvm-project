@@ -12,4 +12,6 @@ entry:
 
 ; CHECK-LABEL: increment:
 ; CHECK: mov r0, x
-; CHECK: add [r0], 1
+; CHECK: mov [[V:r[0-9]+]], [r0]
+; CHECK-NEXT: add [[V]], 1
+; CHECK-NEXT: mov [r0], [[V]]

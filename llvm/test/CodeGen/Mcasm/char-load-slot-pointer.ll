@@ -15,4 +15,4 @@ entry:
 ; The byte is extracted with native arithmetic (mul/div), never a __bit_shr
 ; libcall.
 ; CHECK-NOT: __bit_shr
-; CHECK: static str [65, 0]
+; CHECK: static str [65]

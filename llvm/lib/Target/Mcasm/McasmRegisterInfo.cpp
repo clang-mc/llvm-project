@@ -59,6 +59,11 @@ McasmRegisterInfo::getReservedRegs(const MachineFunction &MF) const {
 
   // Reserve stack pointer
   Reserved.set(Mcasm::rsp);
+  if (MF.getFrameInfo().hasVarSizedObjects() ||
+      MF.getFrameInfo().getMaxAlign() > Align(4))
+    Reserved.set(Mcasm::x15);
+  if (MF.getFrameInfo().getMaxAlign() > Align(4))
+    Reserved.set(Mcasm::x14);
 
   // Reserve compiler-reserved registers s0-s4
   Reserved.set(Mcasm::s0);
@@ -105,6 +110,8 @@ bool McasmRegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
     int64_t FinalOffset = ByteOffset + ExtraOffset;
 
     BuildMI(MBB, II, DL, TII->get(Mcasm::MOV32rr), DstReg).addReg(FrameReg);
+    BuildMI(MBB, II, DL, TII->get(Mcasm::MUL32ri), DstReg)
+        .addReg(DstReg).addImm(4);
     if (FinalOffset != 0)
       BuildMI(MBB, II, DL, TII->get(Mcasm::ADD32ri), DstReg)
           .addReg(DstReg)
@@ -143,6 +150,9 @@ bool McasmRegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
     MCASM_DEBUG_LOG("DEBUG eliminateFrameIndex: Inserted MOV %u, %u\n",
             DstReg.id(), FrameReg.id());
 
+    BuildMI(MBB, II, DL, TII->get(Mcasm::MUL32ri), DstReg)
+        .addReg(DstReg).addImm(4);
+
     // Now replace FrameIndex with DstReg (for two-address form)
     MI.getOperand(FIOperandNum).ChangeToRegister(DstReg, false);
 
@@ -158,24 +168,12 @@ bool McasmRegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
     return false;
   }
 
-  int64_t McasmOffset = ByteOffset;
-
-  // Normal memory operand case
-  // Replace FrameIndex with FrameReg + McasmOffset.
-  // The instruction format is: [BaseReg + Scale*IndexReg + Disp + Segment]
-  // clang-mc's Ptr lowering uses the displacement directly as a heap slot
-  // offset, so keep the frame offset in byte/slot units here. Dividing by 4
-  // would make direct frame accesses disagree with materialized frame
-  // addresses such as FRAMEADDR32.
-  MCASM_DEBUG_LOG("DEBUG eliminateFrameIndex: Normal memory operand case\n");
-  MCASM_DEBUG_LOG("DEBUG eliminateFrameIndex: About to replace with FrameReg=%u, McasmOffset=%lld\n",
-          FrameReg.id(), (long long)McasmOffset);
-  MCASM_DEBUG_LOG("DEBUG eliminateFrameIndex: Operand types: FI=%d, FI+1=%d, FI+2=%d, FI+3=%d, FI+4=%d\n",
-          MI.getOperand(FIOperandNum).getType(),
-          MI.getOperand(FIOperandNum + 1).getType(),
-          MI.getOperand(FIOperandNum + 2).getType(),
-          MI.getOperand(FIOperandNum + 3).getType(),
-          MI.getOperand(FIOperandNum + 4).getType());
+  // Only direct, naturally aligned frame references (including spills)
+  // reach this path. Address-taking uses FRAMEADDR32 above.
+  ByteOffset += MI.getOperand(FIOperandNum + 3).getImm();
+  if (ByteOffset % 4 != 0)
+    report_fatal_error("mcasm: unaligned physical frame operand");
+  int64_t McasmOffset = ByteOffset / 4;
 
   MI.getOperand(FIOperandNum).ChangeToRegister(FrameReg, false);
   MCASM_DEBUG_LOG("DEBUG eliminateFrameIndex: Changed operand 0\n");
@@ -198,7 +196,7 @@ bool McasmRegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
 
 Register
 McasmRegisterInfo::getFrameRegister(const MachineFunction &MF) const {
-  // mcasm always uses rsp (no frame pointer)
-  return Mcasm::rsp;
+  return MF.getSubtarget().getFrameLowering()->hasFP(MF) ? Mcasm::x15
+                                                         : Mcasm::rsp;
 }
 

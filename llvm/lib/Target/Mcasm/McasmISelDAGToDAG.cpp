@@ -121,6 +121,52 @@ void McasmDAGToDAGISel::Select(SDNode *N) {
     return;
   }
 
+  if (N->getOpcode() == McasmISD::DATA_ADDRESS) {
+    SDValue Slot(CurDAG->getMachineNode(Mcasm::MOV32ri, dl, MVT::i32,
+                                       N->getOperand(0)), 0);
+    ReplaceNode(N, CurDAG->getMachineNode(
+                       Mcasm::MUL32ri, dl, MVT::i32, Slot,
+                       CurDAG->getTargetConstant(4, dl, MVT::i32)));
+    return;
+  }
+
+  if (N->getOpcode() == McasmISD::SLOT_LOAD ||
+      N->getOpcode() == McasmISD::SLOT_STORE ||
+      N->getOpcode() == McasmISD::SLOT_UPDATE) {
+    auto *Mem = cast<MemIntrinsicSDNode>(N);
+    SDValue Slot = N->getOperand(1);
+    SmallVector<SDValue, 7> Ops;
+    unsigned Opc;
+    if (N->getOpcode() == McasmISD::SLOT_UPDATE) {
+      Opc = Mcasm::UPDATE_SLOT;
+      SDValue Factor = N->getOperand(3);
+      if (auto *C = dyn_cast<ConstantSDNode>(Factor)) {
+        Factor = CurDAG->getTargetConstant(C->getAPIntValue(), dl, MVT::i32);
+        Opc = Mcasm::UPDATE_SLOT_IMM;
+      }
+      Ops = {Slot, N->getOperand(2), Factor, N->getOperand(4)};
+    } else {
+      SDValue NoReg = CurDAG->getRegister(0, MVT::i32);
+      Ops = {Slot, CurDAG->getTargetConstant(1, dl, MVT::i32), NoReg,
+             N->getOperand(N->getNumOperands() - 1), NoReg};
+      Opc = Mcasm::MOV32rm;
+      if (N->getOpcode() == McasmISD::SLOT_STORE) {
+        SDValue V = N->getOperand(2);
+        Opc = Mcasm::MOV32mr;
+        if (auto *C = dyn_cast<ConstantSDNode>(V)) {
+          V = CurDAG->getTargetConstant(C->getAPIntValue(), dl, MVT::i32);
+          Opc = Mcasm::MOV32mi;
+        }
+        Ops.push_back(V);
+      }
+    }
+    Ops.push_back(N->getOperand(0));
+    auto *Selected = CurDAG->getMachineNode(Opc, dl, N->getVTList(), Ops);
+    CurDAG->setNodeMemRefs(Selected, {Mem->getMemOperand()});
+    ReplaceNode(N, Selected);
+    return;
+  }
+
   // Keep the predicate and both inputs together through allocation.
   if (N->getOpcode() == McasmISD::SETCC_SCORE) {
     SDLoc DL(N);

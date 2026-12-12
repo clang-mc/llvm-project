@@ -35,9 +35,13 @@ attributes #0 = { noinline nounwind optnone }
 
 ; CHECK-LABEL: mini2:
 ; CHECK:      mov [[BUF:r[0-9]+]], rsp
-; CHECK-NEXT: add [[BUF]], 20
-; CHECK-NEXT: mov [rsp+[[OUT:[0-9]+]]], [[BUF]]
-; CHECK:      add {{r[0-9]+}}, 16
-; CHECK:      mov r0, rsp
-; CHECK-NEXT: add r0, [[OUT]]
+; CHECK-NEXT: mul [[BUF]], 4
+; CHECK-NEXT: add [[BUF]], 16
+; CHECK-NEXT: mov [rsp+1], [[BUF]]
+; CHECK-NEXT: mov [rsp+2], 8
+; CHECK-NEXT: mov [rsp+3], 0
+; CHECK-NEXT: mov r0, rsp
+; CHECK-NEXT: mul r0, 4
+; CHECK-NEXT: add r0, 4
 ; CHECK-NEXT: call bump
+; CHECK-NEXT: mov rax, [rsp+3]

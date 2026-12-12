@@ -37,33 +37,33 @@ entry:
 ; CHECK-LABEL: load_wide:
 ; CHECK: mov r0, wide
 ; CHECK: mov rax, [r0]
-; CHECK: add r0, 4
+; CHECK: add r0, 1
 ; CHECK: mov t0, [r0]
 
 ; CHECK-LABEL: load_second_wide:
 ; CHECK: mov
-; CHECK: add {{.*}}, 8
+; CHECK: add {{.*}}, 2
 ; CHECK: mov rax, [{{.*}}]
-; CHECK: add {{.*}}, 12
+; CHECK: add {{.*}}, 3
 ; CHECK: mov t0, [{{.*}}]
 
 ; CHECK-LABEL: store_second_wide:
 ; CHECK: mov
-; CHECK: add {{.*}}, 8
-; CHECK: add {{.*}}, 12
+; CHECK: add {{.*}}, 3
 ; CHECK: mov [{{.*}}], r1
+; CHECK: add {{.*}}, 2
 ; CHECK: mov [{{.*}}], r0
 
 ; CHECK-LABEL: load_mixed_wide:
 ; CHECK: mov
-; CHECK: add {{.*}}, 4
+; CHECK: add {{.*}}, 1
 ; CHECK: mov rax, [{{.*}}]
-; CHECK: add {{.*}}, 8
+; CHECK: add {{.*}}, 2
 ; CHECK: mov t0, [{{.*}}]
 
-; CHECK: static wide [0, 0, 0, 0, 16777216, 0, 0, 0]
-; CHECK: static neg [-1, 0, 0, 0, -1, 0, 0, 0]
-; CHECK: static wide_zeros [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-; CHECK: static wide_array [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16777216, 0, 0, 0]
-; CHECK: static mixed [5, 0, 0, 0, 0, 0, 0, 0, 16777216, 0, 0, 0, 9, 0, 0, 0]
-; CHECK: static one [0, 0, 0, 0, 1072693248, 0, 0, 0]
+; CHECK: static wide [0, 16777216]
+; CHECK: static neg [-1, -1]
+; CHECK: static wide_zeros [0, 0, 0, 0]
+; CHECK: static wide_array [1, 0, 0, 16777216]
+; CHECK: static mixed [5, 0, 16777216, 9]
+; CHECK: static one [0, 1072693248]

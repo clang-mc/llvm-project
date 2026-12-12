@@ -62,7 +62,9 @@ entry:
 
 ; CHECK-LABEL: load_byte_1:
 ; CHECK: mov [[B:r[0-9]+]], bytes
-; CHECK: add [[B]], 1
+; CHECK: mov rax, {{\[}}[[B]]{{\]}}
+; CHECK-NEXT: div rax, 256
+; CHECK-NEXT: rem rax, 256
 ; CHECK-NOT: __bit_shr
 ; CHECK-NOT: bytes+
 
@@ -71,24 +73,32 @@ entry:
 ; CHECK-LABEL: load_i1:
 ; CHECK: mov [[F:r[0-9]+]], flag
 ; CHECK: mov {{[a-z0-9]+}}, {{\[}}[[F]]{{\]}}
+; CHECK-NEXT: rem {{[a-z0-9]+}}, 2
 ; CHECK-NOT: call __bit_and
 
 ; CHECK-LABEL: load_i1_branch:
 ; CHECK: mov [[AF:r[0-9]+]], flag
 ; CHECK: mov {{[a-z0-9]+}}, {{\[}}[[AF]]{{\]}}
+; CHECK-NEXT: rem {{[a-z0-9]+}}, 2
 ; CHECK-NOT: call __bit_and
 
 ; CHECK-LABEL: load_half_1:
 ; CHECK: mov [[H:r[0-9]+]], halves
-; CHECK: add [[H]], 2
+; CHECK: mov rax, {{\[}}[[H]]{{\]}}
+; CHECK-NEXT: div rax, 65536
+; CHECK-NEXT: rem rax, 65536
 ; CHECK-NOT: __bit_shr
 ; CHECK-NOT: halves+
 
 ; CHECK-LABEL: store_byte_1:
 ; CHECK: mov [[SB:[rx][0-9]+]], bytes
-; CHECK: add [[SB]], 1
-; CHECK: mov
-; CHECK: mov [{{[rx][0-9]+}}], {{[a-z0-9]+}}
+; CHECK: mov [[OLD:r[0-9]+]], {{\[}}[[SB]]{{\]}}
+; CHECK: div {{.*}}, 256
+; CHECK: rem {{.*}}, 256
+; CHECK: sub [[DELTA:r[0-9]+]],
+; CHECK-NEXT: mul [[DELTA]], 256
+; CHECK-NEXT: add [[DELTA]], [[OLD]]
+; CHECK-NEXT: mov {{\[}}[[SB]]{{\]}}, [[DELTA]]
 
 ; CHECK-LABEL: store_i1:
 ; CHECK: mov [[SF:[rx][0-9]+]], flag
@@ -96,11 +106,15 @@ entry:
 
 ; CHECK-LABEL: store_half_1:
 ; CHECK: mov [[SH:[rx][0-9]+]], halves
-; CHECK: add [[SH]], 2
-; CHECK: mov
-; CHECK: mov [{{[rx][0-9]+}}], {{[a-z0-9]+}}
+; CHECK: mov [[OLD:r[0-9]+]], {{\[}}[[SH]]{{\]}}
+; CHECK: div {{.*}}, 65536
+; CHECK: rem {{.*}}, 65536
+; CHECK: sub [[DELTA:r[0-9]+]],
+; CHECK-NEXT: mul [[DELTA]], 65536
+; CHECK-NEXT: add [[DELTA]], [[OLD]]
+; CHECK-NEXT: mov {{\[}}[[SH]]{{\]}}, [[DELTA]]
 
-; CHECK: static bytes [65, 66, 67, 68]
-; CHECK: static halves [1, 0, 2, 0, 3, 0, 4, 0]
-; CHECK: static mix [1, 0, 515, 0, 4, 0]
+; CHECK: static bytes [1145258561]
+; CHECK: static halves [131073, 262147]
+; CHECK: static mix [33751041, 4]
 ; CHECK: static flag [1]

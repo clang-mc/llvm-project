@@ -63,26 +63,10 @@ static ISD::CondCode normalizeSameSignIntCC(ISD::CondCode CC) {
   }
 }
 
-static SDValue getAddressUnitSize(SDLoc DL, SelectionDAG &DAG, EVT PtrVT) {
-  return DAG.getConstant(4, DL, PtrVT);
-}
-
-static SDValue lowerPointerToWordAddress(SDValue Ptr, SDLoc DL,
-                                         SelectionDAG &DAG) {
-  return Ptr;
-}
-
-static SDValue lowerPointerByteLane(SDValue Ptr, SDLoc DL,
-                                    SelectionDAG &DAG) {
-  EVT PtrVT = Ptr.getValueType();
-  return DAG.getConstant(0, DL, PtrVT);
-}
-
-static SDValue lowerPointerBitShiftAmount(SDValue Lane, SDLoc DL,
-                                          SelectionDAG &DAG) {
-  EVT PtrVT = Lane.getValueType();
-  return DAG.getNode(ISD::SHL, DL, PtrVT, Lane,
-                     DAG.getConstant(3, DL, PtrVT));
+// C data pointers count bytes. Only raw memory operands and rsp count slots.
+static SDValue byteAddress(SDValue Slot, SDLoc DL, SelectionDAG &DAG) {
+  return DAG.getNode(ISD::MUL, DL, MVT::i32, Slot,
+                     DAG.getConstant(4, DL, MVT::i32));
 }
 
 McasmTargetLowering::McasmTargetLowering(const McasmTargetMachine &TM,
@@ -101,12 +85,11 @@ McasmTargetLowering::McasmTargetLowering(const McasmTargetMachine &TM,
   // Tell LLVM that i64 is not a native type and should be promoted/expanded
   setOperationPromotedToType(ISD::LOAD, MVT::i1, MVT::i32);
   setOperationPromotedToType(ISD::STORE, MVT::i1, MVT::i32);
-  // Sub-32-bit loads: Custom so lowerByteSemanticLoad handles them with a
-  // word load plus a constant mask.
-  // The old ZEXTLOAD re-legalization loop (AND(load,mask) → ZEXTLOAD → byte
-  // load → AND(load,mask) → …) is broken at its source by shouldReduceLoadWidth
-  // returning false, which stops DAGCombine from re-narrowing AND(load,mask)
-  // back into a sub-word zextload.
+  // Custom i32 operations form the boundary between the byte-addressed
+  // SelectionDAG and the slot-addressed VM. In particular an unaligned word
+  // must not be expanded into halfwords which legalize back into the same load.
+  setOperationAction(ISD::LOAD, MVT::i32, Custom);
+  setOperationAction(ISD::STORE, MVT::i32, Custom);
   setLoadExtAction(ISD::EXTLOAD,  MVT::i32, MVT::i1,  Custom);
   setLoadExtAction(ISD::SEXTLOAD, MVT::i32, MVT::i1,  Custom);
   setLoadExtAction(ISD::ZEXTLOAD, MVT::i32, MVT::i1,  Custom);
@@ -359,9 +342,9 @@ McasmTargetLowering::McasmTargetLowering(const McasmTargetMachine &TM,
   setOperationAction(ISD::JumpTable, MVT::i32, Custom);
 
   // Stack operations
-  setOperationAction(ISD::DYNAMIC_STACKALLOC, MVT::i32, Expand);
-  setOperationAction(ISD::STACKSAVE, MVT::Other, Expand);
-  setOperationAction(ISD::STACKRESTORE, MVT::Other, Expand);
+  setOperationAction(ISD::DYNAMIC_STACKALLOC, MVT::i32, Custom);
+  setOperationAction(ISD::STACKSAVE, MVT::Other, Custom);
+  setOperationAction(ISD::STACKRESTORE, MVT::Other, Custom);
 
   // Expand unsupported operations
   setOperationAction(ISD::VASTART, MVT::Other, Custom);
@@ -575,7 +558,8 @@ SDValue McasmTargetLowering::LowerFormalArguments(
       FuncInfo->setRegSaveFrameIndex(0);
     } else {
       int FI =
-          MFI.CreateFixedObject(VarArgsRegSaveSize, -VarArgsRegSaveSize, false);
+          MFI.CreateFixedObject(VarArgsRegSaveSize,
+                                -static_cast<int64_t>(VarArgsRegSaveSize), false);
       FuncInfo->setVarArgsFrameIndex(FI);
       FuncInfo->setRegSaveFrameIndex(FI);
 
@@ -796,7 +780,9 @@ SDValue McasmTargetLowering::LowerCall(
         // until the final direct word memory operand is formed.
         SDValue PtrOff = DAG.getIntPtrConstant(ByteOff, dl);
         PtrOff = DAG.getNode(ISD::ADD, dl, MVT::i32,
-                             DAG.getRegister(Mcasm::rsp, MVT::i32), PtrOff);
+                             byteAddress(DAG.getRegister(Mcasm::rsp, MVT::i32),
+                                         dl, DAG),
+                             PtrOff);
         MemOpChains.push_back(DAG.getStore(Chain, dl, Arg, PtrOff,
                                            MachinePointerInfo()));
       }
@@ -954,23 +940,7 @@ SDValue McasmTargetLowering::LowerReturn(
     SDValue Val = OutVals[VA.getValNo()];
     Val = materializeSextExtractI32(Val);
 
-    // Materialize FrameIndex returns as an address expression.
-    // Returning an alloca pointer can surface as a raw FrameIndex at this point;
-    // CopyToReg expects a register/immediate value, not a frame index node.
-    if (Val.getOpcode() == ISD::FrameIndex) {
-      auto *FI = cast<FrameIndexSDNode>(Val);
-      const auto *TFI = static_cast<const McasmFrameLowering *>(
-          MF.getSubtarget().getFrameLowering());
-      Register FrameReg;
-      StackOffset Offset = TFI->getFrameIndexReference(MF, FI->getIndex(), FrameReg);
-      SDValue Base = DAG.getRegister(FrameReg, MVT::i32);
-      int64_t Off = Offset.getFixed();
-      if (Off != 0)
-        Val = DAG.getNode(ISD::ADD, dl, MVT::i32, Base,
-                          DAG.getConstant(Off, dl, MVT::i32));
-      else
-        Val = Base;
-    }
+    // Frame addresses remain symbolic until PEI knows the final byte offset.
 
     // f32 return values must be bitcast to i32 bits before writing to return register
     if (VA.getLocInfo() == CCValAssign::BCvt)
@@ -1006,6 +976,10 @@ const char *McasmTargetLowering::getTargetNodeName(unsigned Opcode) const {
   case McasmISD::CMP:             return "McasmISD::CMP";
   case McasmISD::BRCOND:          return "McasmISD::BRCOND";
   case McasmISD::BR_CC:           return "McasmISD::BR_CC";
+  case McasmISD::DATA_ADDRESS:   return "McasmISD::DATA_ADDRESS";
+  case McasmISD::SLOT_LOAD:      return "McasmISD::SLOT_LOAD";
+  case McasmISD::SLOT_STORE:     return "McasmISD::SLOT_STORE";
+  case McasmISD::SLOT_UPDATE:    return "McasmISD::SLOT_UPDATE";
   case McasmISD::Wrapper:         return "McasmISD::Wrapper";
   case McasmISD::WrapperPIC:      return "McasmISD::WrapperPIC";
   case McasmISD::FunctionWrapper: return "McasmISD::FunctionWrapper";
@@ -1021,239 +995,266 @@ const char *McasmTargetLowering::getTargetNodeName(unsigned Opcode) const {
   }
 }
 
+namespace {
+// Each part is contained in a single physical word. A naturally aligned
+// halfword may start in lane 0 or 2. Byte parts also handle packed fields
+// straddling two words without speculatively accessing the next slot.
+struct SlotPart {
+  SDValue Slot;
+  SDValue Factor;
+  MachineMemOperand *MMO;
+  int64_t FrameDisplacement = 0;
+};
+
+class ByteAccess {
+  SelectionDAG &DAG;
+  SDLoc DL;
+  MemSDNode *Mem;
+  SDValue Ptr;
+
+public:
+  ByteAccess(SelectionDAG &DAG, SDValue Op, SDValue Ptr)
+      : DAG(DAG), DL(Op), Mem(cast<MemSDNode>(Op)), Ptr(Ptr) {}
+
+  unsigned size() const { return Mem->getMemoryVT().getStoreSize(); }
+
+  unsigned partSize() const {
+    return std::min<uint64_t>(size(), Mem->getAlign().value());
+  }
+
+  SDValue constant(uint32_t X) const {
+    return DAG.getConstant(X, DL, MVT::i32);
+  }
+
+  SDValue binary(unsigned Opcode, SDValue A, SDValue B) const {
+    return DAG.getNode(Opcode, DL, MVT::i32, A, B);
+  }
+
+  SDValue divide(SDValue X, SDValue By) const {
+    if (isOneConstant(By))
+      return X;
+    if (auto *C = dyn_cast<ConstantSDNode>(X))
+      if (auto *D = dyn_cast<ConstantSDNode>(By))
+        return constant(C->getSExtValue() >> Log2_32(D->getZExtValue()));
+    return binary(McasmISD::FLOOR_DIV, X, By);
+  }
+
+  SDValue remainder(SDValue X, uint32_t Modulus) const {
+    if (auto *C = dyn_cast<ConstantSDNode>(X))
+      return constant(C->getZExtValue() % Modulus);
+    return binary(McasmISD::FLOOR_REM, X, constant(Modulus));
+  }
+
+  SlotPart part(unsigned Offset) const {
+    SDValue P = Offset ? binary(ISD::ADD, Ptr, constant(Offset)) : Ptr;
+    MachineMemOperand *MMO = Mem->getMemOperand();
+    if (partSize() != size())
+      MMO = DAG.getMachineFunction().getMachineMemOperand(
+          MMO, Offset, LLT::scalar(partSize() * 8));
+
+    // Recover an explicitly materialized static slot without a multiply/divide.
+    SDValue Base = P;
+    int64_t Addend = 0;
+    if ((P.getOpcode() == ISD::ADD || P.getOpcode() == ISD::PTRADD) &&
+        isa<ConstantSDNode>(P.getOperand(1))) {
+      Base = P.getOperand(0);
+      Addend = cast<ConstantSDNode>(P.getOperand(1))->getSExtValue();
+    }
+    SDValue Symbol;
+    if (Base.getOpcode() == McasmISD::DATA_ADDRESS)
+      Symbol = Base.getOperand(0);
+    else if (auto *GA = dyn_cast<GlobalAddressSDNode>(Base)) {
+      if (!isa<Function>(GA->getGlobal())) {
+        Symbol = DAG.getTargetGlobalAddress(GA->getGlobal(), DL, MVT::i32);
+        Addend += GA->getOffset();
+      }
+    }
+    if (Symbol) {
+      SDValue S = DAG.getNode(McasmISD::Wrapper, DL, MVT::i32, Symbol);
+      if (Addend >> 2)
+        S = binary(ISD::ADD, S, constant(Addend >> 2));
+      return {S, constant(1U << ((Addend & 3) * 8)), MMO};
+    }
+    if (auto *FI = dyn_cast<FrameIndexSDNode>(Base)) {
+      int Index = FI->getIndex();
+      const auto &MFI = DAG.getMachineFunction().getFrameInfo();
+      if (MFI.getObjectAlign(Index) >= Align(4)) {
+        if (partSize() == 4 && Addend % 4 == 0)
+          return {DAG.getTargetFrameIndex(Index, MVT::i32), constant(1), MMO,
+                  Addend};
+        return {divide(P, constant(4)), constant(1U << ((Addend & 3) * 8)), MMO};
+      }
+    }
+
+    SDValue Slot = divide(P, constant(4));
+    if (partSize() == 4)
+      return {Slot, constant(1), MMO};
+    if (Mem->getAlign() >= Align(4))
+      return {Slot, constant(1U << (Offset * 8)), MMO};
+
+    // 256^lane = (1 + 255 * lowBit) * (1 + 65535 * highBit).
+    // All divisors are positive and scoreboard remainder is nonnegative.
+    SDValue High = divide(remainder(P, 4), constant(2));
+    SDValue Factor = binary(ISD::ADD, constant(1),
+                            binary(ISD::MUL, High, constant(65535)));
+    if (partSize() == 1) {
+      SDValue Low = binary(ISD::ADD, constant(1),
+                           binary(ISD::MUL, remainder(P, 2), constant(255)));
+      Factor = binary(ISD::MUL, Factor, Low);
+    }
+    return {Slot, Factor, MMO};
+  }
+};
+} // namespace
+
 SDValue McasmTargetLowering::lowerByteSemanticLoad(SDValue Op,
                                                    SelectionDAG &DAG) const {
   auto *LD = cast<LoadSDNode>(Op);
+  if (Op.getValueType() != MVT::i32 || LD->isIndexed())
+    return SDValue();
   SDLoc DL(Op);
-  MVT VT = Op.getSimpleValueType();
-  MVT MemVT = LD->getMemoryVT().getSimpleVT();
-
-  if (VT != MVT::i32 || LD->getExtensionType() == ISD::NON_EXTLOAD)
-    return SDValue();
-
-  if (MemVT != MVT::i1 && MemVT != MVT::i8 && MemVT != MVT::i16)
-    return SDValue();
-
-  EVT PtrVT = LD->getBasePtr().getValueType();
-  SDValue BasePtr = LD->getBasePtr();
-  SDValue WordPtr = lowerPointerToWordAddress(BasePtr, DL, DAG);
-  SDValue Lane = lowerPointerByteLane(BasePtr, DL, DAG);
-  SDValue WideLoad = DAG.getLoad(
-      MVT::i32, DL, LD->getChain(), WordPtr, LD->getPointerInfo(), Align(4),
-      LD->getMemOperand()->getFlags(), LD->getAAInfo(), LD->getRanges());
-  SDValue Value = WideLoad;
-
-  if (MemVT == MVT::i1) {
-    if (LD->getExtensionType() != ISD::EXTLOAD)
-      Value = DAG.getNode(ISD::AND, DL, MVT::i32, Value,
-                          DAG.getConstant(1, DL, MVT::i32));
-    if (LD->getExtensionType() == ISD::SEXTLOAD)
-      Value = DAG.getNode(ISD::SUB, DL, MVT::i32,
-                          DAG.getConstant(0, DL, MVT::i32), Value);
-    SDValue Ops[] = {Value, WideLoad.getValue(1)};
-    return DAG.getMergeValues(Ops, DL);
-  }
-
-  if (MemVT == MVT::i8) {
-    SDValue ShiftAmt = lowerPointerBitShiftAmount(Lane, DL, DAG);
-    if (PtrVT != MVT::i32)
-      ShiftAmt = DAG.getNode(ISD::TRUNCATE, DL, MVT::i32, ShiftAmt);
-    Value = DAG.getNode(ISD::SRL, DL, MVT::i32, Value, ShiftAmt);
-    Value = DAG.getNode(ISD::AND, DL, MVT::i32, Value,
-                        DAG.getConstant(0xFF, DL, MVT::i32));
-    if (LD->getExtensionType() == ISD::SEXTLOAD) {
-      SDValue Amt = DAG.getConstant(24, DL, MVT::i32);
-      Value = DAG.getNode(ISD::SRA, DL, MVT::i32,
-                          DAG.getNode(ISD::SHL, DL, MVT::i32, Value, Amt),
-                          Amt);
+  ByteAccess A(DAG, Op, LD->getBasePtr());
+  SDValue Chain = LD->getChain(), Value;
+  unsigned Part = A.partSize();
+  for (unsigned I = 0; I < A.size(); I += Part) {
+    auto [Slot, Factor, MMO, Disp] = A.part(I);
+    SDValue Word = DAG.getMemIntrinsicNode(
+        McasmISD::SLOT_LOAD, DL, DAG.getVTList(MVT::i32, MVT::Other),
+        {Chain, Slot, DAG.getTargetConstant(Disp, DL, MVT::i32)},
+        MVT::getIntegerVT(Part * 8), MMO);
+    Chain = Word.getValue(1);
+    SDValue V = Word;
+    if (Part < 4) {
+      V = A.divide(V, Factor);
+      V = A.remainder(V, LD->getMemoryVT() == MVT::i1 ? 2 : 1U << (Part * 8));
     }
-    SDValue Ops[] = {Value, WideLoad.getValue(1)};
-    return DAG.getMergeValues(Ops, DL);
+    if (I)
+      V = A.binary(ISD::MUL, V, A.constant(1U << (I * 8)));
+    Value = Value ? A.binary(ISD::ADD, Value, V) : V;
   }
-
-  SDValue ShiftAmt = lowerPointerBitShiftAmount(Lane, DL, DAG);
-  if (PtrVT != MVT::i32)
-    ShiftAmt = DAG.getNode(ISD::TRUNCATE, DL, MVT::i32, ShiftAmt);
-  bool SingleWordHalfword = LD->getAlign() >= Align(2);
-  if (const auto *LaneC = dyn_cast<ConstantSDNode>(Lane))
-    SingleWordHalfword = SingleWordHalfword || LaneC->getZExtValue() != 3;
-  if (SingleWordHalfword) {
-    Value = DAG.getNode(ISD::SRL, DL, MVT::i32, Value, ShiftAmt);
-    Value = DAG.getNode(ISD::AND, DL, MVT::i32, Value,
-                        DAG.getConstant(0xFFFF, DL, MVT::i32));
-    if (LD->getExtensionType() == ISD::SEXTLOAD) {
-      SDValue Amt = DAG.getConstant(16, DL, MVT::i32);
-      Value = DAG.getNode(ISD::SRA, DL, MVT::i32,
-                          DAG.getNode(ISD::SHL, DL, MVT::i32, Value, Amt),
-                          Amt);
-    }
-    SDValue Ops[] = {Value, WideLoad.getValue(1)};
-    return DAG.getMergeValues(Ops, DL);
-  }
-
-  SDValue LowByte = DAG.getNode(ISD::SRL, DL, MVT::i32, Value, ShiftAmt);
-  LowByte = DAG.getNode(ISD::AND, DL, MVT::i32, LowByte,
-                        DAG.getConstant(0xFF, DL, MVT::i32));
-
-  SDValue NextPtr =
-      DAG.getNode(ISD::ADD, DL, PtrVT, BasePtr, DAG.getConstant(1, DL, PtrVT));
-  SDValue NextWordPtr = lowerPointerToWordAddress(NextPtr, DL, DAG);
-  SDValue NextLane = lowerPointerByteLane(NextPtr, DL, DAG);
-  SDValue NextLoad =
-      DAG.getLoad(MVT::i32, DL, WideLoad.getValue(1), NextWordPtr,
-                  MachinePointerInfo(), Align(4),
-                  LD->getMemOperand()->getFlags(), LD->getAAInfo(),
-                  LD->getRanges());
-  SDValue NextShiftAmt = lowerPointerBitShiftAmount(NextLane, DL, DAG);
-  if (PtrVT != MVT::i32)
-    NextShiftAmt = DAG.getNode(ISD::TRUNCATE, DL, MVT::i32, NextShiftAmt);
-  SDValue HighByte =
-      DAG.getNode(ISD::SRL, DL, MVT::i32, NextLoad, NextShiftAmt);
-  HighByte = DAG.getNode(ISD::AND, DL, MVT::i32, HighByte,
-                         DAG.getConstant(0xFF, DL, MVT::i32));
-  Value = DAG.getNode(ISD::OR, DL, MVT::i32, LowByte,
-                      DAG.getNode(ISD::SHL, DL, MVT::i32, HighByte,
-                                  DAG.getConstant(8, DL, MVT::i32)));
   if (LD->getExtensionType() == ISD::SEXTLOAD) {
-    SDValue Amt = DAG.getConstant(16, DL, MVT::i32);
-    Value = DAG.getNode(ISD::SRA, DL, MVT::i32,
-                        DAG.getNode(ISD::SHL, DL, MVT::i32, Value, Amt), Amt);
+    unsigned Bits = LD->getMemoryVT().getSizeInBits();
+    // Wrap the sign bit into the high position and use floor division.
+    SDValue Scale = A.constant(1U << (32 - Bits));
+    if (Bits == 1)
+      Value = A.binary(ISD::SUB, A.constant(0), Value);
+    else
+      Value = A.divide(A.binary(ISD::MUL, Value, Scale), Scale);
   }
-  SDValue Ops[] = {Value, NextLoad.getValue(1)};
-  return DAG.getMergeValues(Ops, DL);
+  return DAG.getMergeValues({Value, Chain}, DL);
 }
 
 SDValue McasmTargetLowering::lowerByteSemanticStore(SDValue Op,
                                                     SelectionDAG &DAG) const {
   auto *ST = cast<StoreSDNode>(Op);
-  SDLoc DL(Op);
-  MVT MemVT = ST->getMemoryVT().getSimpleVT();
   SDValue Value = ST->getValue();
-  MVT ValVT = Value.getSimpleValueType();
-
-  if (ValVT.bitsGT(MVT::i32))
-    Value = DAG.getNode(ISD::TRUNCATE, DL, MVT::i32, Value);
-  else if (ValVT != MVT::i32)
-    Value = DAG.getNode(ISD::ZERO_EXTEND, DL, MVT::i32, Value);
-
-  EVT PtrVT = ST->getBasePtr().getValueType();
-  SDValue BasePtr = ST->getBasePtr();
-  SDValue WordPtr = lowerPointerToWordAddress(BasePtr, DL, DAG);
-
-  if (!ST->isTruncatingStore())
+  if (Value.getValueType() != MVT::i32 || ST->isIndexed())
     return SDValue();
-
-  if (MemVT != MVT::i1 && MemVT != MVT::i8 && MemVT != MVT::i16)
-    return SDValue();
-
-  if (MemVT == MVT::i1) {
-    Value = DAG.getNode(ISD::AND, DL, MVT::i32, Value,
-                        DAG.getConstant(1, DL, MVT::i32));
-    return DAG.getStore(ST->getChain(), DL, Value, WordPtr,
-                        ST->getPointerInfo(), Align(4),
-                        ST->getMemOperand()->getFlags(), ST->getAAInfo());
+  SDLoc DL(Op);
+  ByteAccess A(DAG, Op, ST->getBasePtr());
+  SDValue Chain = ST->getChain();
+  unsigned Part = A.partSize();
+  for (unsigned I = 0; I < A.size(); I += Part) {
+    auto [Slot, Factor, MMO, Disp] = A.part(I);
+    if (Part == 4)
+      return DAG.getMemIntrinsicNode(McasmISD::SLOT_STORE, DL,
+                                     DAG.getVTList(MVT::Other),
+                                     {Chain, Slot, Value, DAG.getTargetConstant(Disp, DL, MVT::i32)},
+                                     MVT::i32, MMO);
+    SDValue V = A.divide(Value, A.constant(1U << (I * 8)));
+    unsigned Mod = 1U << (Part * 8);
+    V = A.remainder(V, ST->getMemoryVT() == MVT::i1 ? 2 : Mod);
+    Chain = DAG.getMemIntrinsicNode(
+        McasmISD::SLOT_UPDATE, DL, DAG.getVTList(MVT::Other),
+        {Chain, Slot, V, Factor, DAG.getTargetConstant(Mod, DL, MVT::i32)},
+        MVT::getIntegerVT(Part * 8), MMO);
   }
+  return Chain;
+}
 
-  SDValue Lane = lowerPointerByteLane(BasePtr, DL, DAG);
-  // The read-modify-write helper load must carry pure load semantics.  Reusing
-  // the store's MMO flags (which include MOStore) would tag a MOV32rm load with
-  // mayStore and trip the machine verifier ("Missing mayStore flag").
-  SDValue OldWord =
-      DAG.getLoad(MVT::i32, DL, ST->getChain(), WordPtr, ST->getPointerInfo(),
-                  Align(4), MachineMemOperand::MOLoad, ST->getAAInfo());
-  SDValue ShiftAmt = lowerPointerBitShiftAmount(Lane, DL, DAG);
-  if (PtrVT != MVT::i32)
-    ShiftAmt = DAG.getNode(ISD::TRUNCATE, DL, MVT::i32, ShiftAmt);
-
-  if (MemVT == MVT::i8) {
-    SDValue MaskShifted = DAG.getNode(
-        ISD::SHL, DL, MVT::i32, DAG.getConstant(0xFF, DL, MVT::i32), ShiftAmt);
-    SDValue Cleared = DAG.getNode(
-        ISD::AND, DL, MVT::i32, OldWord,
-        DAG.getNode(ISD::XOR, DL, MVT::i32, MaskShifted,
-                    DAG.getConstant(-1, DL, MVT::i32)));
-    SDValue Inserted =
-        DAG.getNode(ISD::SHL, DL, MVT::i32,
-                    DAG.getNode(ISD::AND, DL, MVT::i32, Value,
-                                DAG.getConstant(0xFF, DL, MVT::i32)),
-                    ShiftAmt);
-    return DAG.getStore(OldWord.getValue(1), DL,
-                        DAG.getNode(ISD::OR, DL, MVT::i32, Cleared, Inserted),
-                        WordPtr, ST->getPointerInfo(), Align(4),
-                        ST->getMemOperand()->getFlags(), ST->getAAInfo());
-  }
-
-  bool SingleWordHalfword = ST->getAlign() >= Align(2);
-  if (const auto *LaneC = dyn_cast<ConstantSDNode>(Lane))
-    SingleWordHalfword = SingleWordHalfword || LaneC->getZExtValue() != 3;
-  if (SingleWordHalfword) {
-    SDValue MaskShifted =
-        DAG.getNode(ISD::SHL, DL, MVT::i32,
-                    DAG.getConstant(0xFFFF, DL, MVT::i32), ShiftAmt);
-    SDValue Cleared = DAG.getNode(
-        ISD::AND, DL, MVT::i32, OldWord,
-        DAG.getNode(ISD::XOR, DL, MVT::i32, MaskShifted,
-                    DAG.getConstant(-1, DL, MVT::i32)));
-    SDValue Inserted =
-        DAG.getNode(ISD::SHL, DL, MVT::i32,
-                    DAG.getNode(ISD::AND, DL, MVT::i32, Value,
-                                DAG.getConstant(0xFFFF, DL, MVT::i32)),
-                    ShiftAmt);
-    return DAG.getStore(OldWord.getValue(1), DL,
-                        DAG.getNode(ISD::OR, DL, MVT::i32, Cleared, Inserted),
-                        WordPtr, ST->getPointerInfo(), Align(4),
-                        ST->getMemOperand()->getFlags(), ST->getAAInfo());
-  }
-
-  SDValue LowByte = DAG.getNode(ISD::AND, DL, MVT::i32, Value,
-                                DAG.getConstant(0xFF, DL, MVT::i32));
-  SDValue HighByte = DAG.getNode(ISD::AND, DL, MVT::i32,
-                                 DAG.getNode(ISD::SRL, DL, MVT::i32, Value,
-                                             DAG.getConstant(8, DL, MVT::i32)),
-                                 DAG.getConstant(0xFF, DL, MVT::i32));
-
-  SDValue LowMaskShifted = DAG.getNode(
-      ISD::SHL, DL, MVT::i32, DAG.getConstant(0xFF, DL, MVT::i32), ShiftAmt);
-  SDValue LowCleared = DAG.getNode(
-      ISD::AND, DL, MVT::i32, OldWord,
-      DAG.getNode(ISD::XOR, DL, MVT::i32, LowMaskShifted,
-                  DAG.getConstant(-1, DL, MVT::i32)));
-  SDValue LowInserted =
-      DAG.getNode(ISD::SHL, DL, MVT::i32, LowByte, ShiftAmt);
-  SDValue FirstStoreValue =
-      DAG.getNode(ISD::OR, DL, MVT::i32, LowCleared, LowInserted);
-  SDValue FirstStore =
-      DAG.getStore(OldWord.getValue(1), DL, FirstStoreValue, WordPtr,
-                   ST->getPointerInfo(), Align(4),
-                   ST->getMemOperand()->getFlags(), ST->getAAInfo());
-
-  SDValue NextPtr =
-      DAG.getNode(ISD::ADD, DL, PtrVT, BasePtr, DAG.getConstant(1, DL, PtrVT));
-  SDValue NextWordPtr = lowerPointerToWordAddress(NextPtr, DL, DAG);
-  SDValue NextLane = lowerPointerByteLane(NextPtr, DL, DAG);
-  SDValue NextOld =
-      DAG.getLoad(MVT::i32, DL, FirstStore, NextWordPtr, MachinePointerInfo(),
-                  Align(4), MachineMemOperand::MOLoad, ST->getAAInfo());
-  SDValue NextShiftAmt = lowerPointerBitShiftAmount(NextLane, DL, DAG);
-  if (PtrVT != MVT::i32)
-    NextShiftAmt = DAG.getNode(ISD::TRUNCATE, DL, MVT::i32, NextShiftAmt);
-  SDValue NextMaskShifted = DAG.getNode(
-      ISD::SHL, DL, MVT::i32, DAG.getConstant(0xFF, DL, MVT::i32), NextShiftAmt);
-  SDValue NextCleared = DAG.getNode(
-      ISD::AND, DL, MVT::i32, NextOld,
-      DAG.getNode(ISD::XOR, DL, MVT::i32, NextMaskShifted,
-                  DAG.getConstant(-1, DL, MVT::i32)));
-  SDValue NextInserted =
-      DAG.getNode(ISD::SHL, DL, MVT::i32, HighByte, NextShiftAmt);
-  SDValue NextStoreValue =
-      DAG.getNode(ISD::OR, DL, MVT::i32, NextCleared, NextInserted);
-  return DAG.getStore(NextOld.getValue(1), DL, NextStoreValue, NextWordPtr,
-                      MachinePointerInfo(), Align(4),
-                      ST->getMemOperand()->getFlags(), ST->getAAInfo());
+// Only expand the RMW after DAG scheduling. Independent byte stores often
+// share a chain input (e.g. memset); hoisting their helper loads above each
+// other would lose earlier updates to the same slot.
+MachineBasicBlock *McasmTargetLowering::EmitInstrWithCustomInserter(
+    MachineInstr &MI, MachineBasicBlock *MBB) const {
+  assert(MI.getOpcode() == Mcasm::UPDATE_SLOT ||
+         MI.getOpcode() == Mcasm::UPDATE_SLOT_IMM);
+  MachineFunction &MF = *MBB->getParent();
+  const auto &TII = *MF.getSubtarget().getInstrInfo();
+  MachineRegisterInfo &MRI = MF.getRegInfo();
+  auto Reg = [&]() { return MRI.createVirtualRegister(&Mcasm::GR32RegClass); };
+  auto Emit = [&](unsigned Opc, Register Dst) {
+    return BuildMI(*MBB, MI, MI.getDebugLoc(), TII.get(Opc), Dst);
+  };
+  Register Slot = MI.getOperand(0).getReg();
+  Register V = MI.getOperand(1).getReg();
+  const MachineOperand &Factor = MI.getOperand(2);
+  int64_t Mod = MI.getOperand(3).getImm();
+  Register Old = Reg(), Shifted = Reg(), Field = Reg(), Diff = Reg();
+  Register Delta = Reg(), Result = Reg();
+  auto Address = [&](MachineInstrBuilder MIB) {
+    return MIB.addReg(Slot).addImm(1).addReg(0).addImm(0).addReg(0);
+  };
+  // Model the physical slot conservatively: a byte can be anywhere within
+  // it. Never attach a narrow TBAA tag or a store flag to the helper load.
+  const MachineMemOperand *MMO = *MI.memoperands_begin();
+  auto Physical = [&](MachineMemOperand::Flags Flags) {
+    if (MMO->isVolatile())
+      Flags |= MachineMemOperand::MOVolatile;
+    return MF.getMachineMemOperand(MMO->getPointerInfo().getWithOffset(-3),
+                                   Flags, LocationSize::precise(7), Align(1));
+  };
+  Address(Emit(Mcasm::MOV32rm, Old)).addMemOperand(Physical(MachineMemOperand::MOLoad));
+  if (Factor.isImm() && Factor.getImm() == 1)
+    Shifted = Old;
+  else if (Factor.isImm())
+    Emit(Mcasm::DIV32ri, Shifted).addReg(Old).addImm(Factor.getImm());
+  else
+    Emit(Mcasm::DIV32rr, Shifted).addReg(Old).addReg(Factor.getReg());
+  Emit(Mcasm::REM32ri, Field).addReg(Shifted).addImm(Mod);
+  Emit(Mcasm::SUB32rr, Diff).addReg(V).addReg(Field);
+  if (Factor.isImm() && Factor.getImm() == 1)
+    Delta = Diff;
+  else if (Factor.isImm())
+    Emit(Mcasm::MUL32ri, Delta).addReg(Diff).addImm(Factor.getImm());
+  else
+    Emit(Mcasm::MUL32rr, Delta).addReg(Diff).addReg(Factor.getReg());
+  Emit(Mcasm::ADD32rr, Result).addReg(Old).addReg(Delta);
+  Address(BuildMI(*MBB, MI, MI.getDebugLoc(), TII.get(Mcasm::MOV32mr)))
+      .addReg(Result).addMemOperand(Physical(MachineMemOperand::MOStore));
+  MI.eraseFromParent();
+  return MBB;
 }
 
 SDValue McasmTargetLowering::LowerOperation(SDValue Op, SelectionDAG &DAG) const {
   switch (Op.getOpcode()) {
+  case ISD::STACKSAVE:
+  case ISD::STACKRESTORE:
+  case ISD::DYNAMIC_STACKALLOC: {
+    SDLoc DL(Op);
+    SDValue Chain = Op.getOperand(0);
+    auto C = [&](uint32_t V) { return DAG.getConstant(V, DL, MVT::i32); };
+    if (Op.getOpcode() == ISD::STACKRESTORE) {
+      SDValue S = DAG.getNode(McasmISD::FLOOR_DIV, DL, MVT::i32,
+                              Op.getOperand(1), C(4));
+      return DAG.getCopyToReg(Chain, DL, Mcasm::rsp, S);
+    }
+    SDValue SP = DAG.getCopyFromReg(Chain, DL, Mcasm::rsp, MVT::i32);
+    SDValue Addr = byteAddress(SP, DL, DAG);
+    Chain = SP.getValue(1);
+    if (Op.getOpcode() == ISD::DYNAMIC_STACKALLOC) {
+      uint32_t Alignment = std::max<uint64_t>(
+          4, cast<ConstantSDNode>(Op.getOperand(2))->getZExtValue());
+      Addr = DAG.getNode(ISD::SUB, DL, MVT::i32, Addr, Op.getOperand(1));
+      SDValue Units = DAG.getNode(McasmISD::FLOOR_DIV, DL, MVT::i32, Addr,
+                                  C(Alignment));
+      SDValue Slots = DAG.getNode(ISD::MUL, DL, MVT::i32, Units,
+                                  C(Alignment / 4));
+      Chain = DAG.getCopyToReg(Chain, DL, Mcasm::rsp, Slots);
+      Addr = byteAddress(Slots, DL, DAG);
+    }
+    return DAG.getMergeValues({Addr, Chain}, DL);
+  }
   case ISD::LOAD:
     if (SDValue V = lowerByteSemanticLoad(Op, DAG))
       return V;
@@ -1613,7 +1614,7 @@ SDValue McasmTargetLowering::lowerVAARG(SDValue Op, SelectionDAG &DAG) const {
                           .getTypeAllocSize(VT.getTypeForEVT(*DAG.getContext()))
                           .getKnownMinValue();
   SDValue NextVAList = DAG.getNode(ISD::ADD, DL, PtrVT, VAList,
-                                   DAG.getConstant(ArgBytes, DL, PtrVT));
+                                   DAG.getConstant(alignTo(ArgBytes, 4), DL, PtrVT));
 
   // Store the incremented va_list pointer.
   Chain = DAG.getStore(VAListLoad.getValue(1), DL, NextVAList, VAListPtr,
@@ -1650,7 +1651,7 @@ SDValue McasmTargetLowering::lowerGlobalAddress(SDValue Op,
   } else {
     // Data address - use regular Wrapper -> will match MOV32ri
     MCASM_DEBUG_LOG("DEBUG: Using Wrapper for %s\n", GV->getName().str().c_str());
-    BaseAddr = DAG.getNode(McasmISD::Wrapper, DL, Ty, TargetAddr);
+    BaseAddr = DAG.getNode(McasmISD::DATA_ADDRESS, DL, Ty, TargetAddr);
   }
 
   if (Offset == 0)
@@ -2585,7 +2586,7 @@ SDValue McasmTargetLowering::PerformDAGCombine(SDNode *N,
 static bool getMcasmConstCString(SDValue Ptr, std::string &Out) {
   // By the time INTRINSIC_VOID is legalized, its GlobalAddress operand has
   // already been custom-lowered (see lowerGlobalAddress): a bare symbol becomes
-  // McasmISD::Wrapper(TargetGlobalAddress) and a symbol+offset becomes
+  // McasmISD::DATA_ADDRESS(TargetGlobalAddress) and a symbol+offset becomes
   // PTRADD(Wrapper(...), constByteOffset). Peel those back to the underlying
   // GlobalAddressSDNode plus a byte offset. TargetGlobalAddress is still a
   // GlobalAddressSDNode, so dyn_cast below matches it.
@@ -2598,7 +2599,8 @@ static bool getMcasmConstCString(SDValue Ptr, std::string &Out) {
       Offset += Ptr.getConstantOperandVal(1);
       Ptr = Ptr.getOperand(0);
       Changed = true;
-    } else if (Opc == McasmISD::Wrapper || Opc == McasmISD::FunctionWrapper) {
+    } else if (Opc == McasmISD::DATA_ADDRESS || Opc == McasmISD::Wrapper ||
+               Opc == McasmISD::FunctionWrapper) {
       Ptr = Ptr.getOperand(0);
       Changed = true;
     }

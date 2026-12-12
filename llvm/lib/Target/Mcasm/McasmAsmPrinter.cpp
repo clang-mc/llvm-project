@@ -22,6 +22,8 @@
 //===----------------------------------------------------------------------===//
 
 #include "McasmAsmPrinter.h"
+#include "llvm/TargetParser/McasmABI.h"
+#include "llvm/IR/Metadata.h"
 #include "TargetInfo/McasmDebug.h"
 #include "MCTargetDesc/McasmMCTargetDesc.h"
 #include "MCTargetDesc/McasmInstPrinter.h"
@@ -414,40 +416,24 @@ static void appendMcasmInitWord(std::string &Output, bool &NeedComma,
                       std::to_string(static_cast<int32_t>(Word)));
 }
 
-static void appendMcasmInitBits(const APInt &Bits, uint64_t StorageBits,
-                                std::string &Output, bool &NeedComma) {
-  unsigned NumWords = std::max<uint64_t>(1, divideCeil(StorageBits, 32ULL));
-  APInt Padded = Bits.zextOrTrunc(NumWords * 32);
-  for (unsigned I = 0; I != NumWords; ++I) {
-    uint32_t Word = Padded.lshr(I * 32).trunc(32).getZExtValue();
-    appendMcasmInitWord(Output, NeedComma, Word);
-  }
-}
-
-static void ensureMcasmInitSlot(SmallVectorImpl<uint32_t> &Slots,
-                                uint64_t Offset) {
-  if (Slots.size() <= Offset)
-    Slots.resize(Offset + 1, 0);
-}
-
 static void ensureMcasmInitRange(SmallVectorImpl<uint32_t> &Slots,
                                  uint64_t Offset, uint64_t Size) {
-  if (Size == 0)
-    Size = 1;
-  ensureMcasmInitSlot(Slots, Offset + Size - 1);
+  uint64_t End = Offset + Size;
+  if (End < Offset || End > 0x70000)
+    report_fatal_error("mcasm: object exceeds static memory capacity");
+  Slots.resize(std::max<uint64_t>(Slots.size(), divideCeil(End, 4ULL)), 0);
 }
 
+// DataLayout offsets are bytes, even inside packed structs. Each emitted
+// signed int is the little-endian representation of four adjacent bytes.
 static void writeBitsToMcasmSlots(const APInt &Bits, uint64_t StorageBits,
                                   SmallVectorImpl<uint32_t> &Slots,
                                   uint64_t Offset) {
-  uint64_t NumBytes = std::max<uint64_t>(1, divideCeil(StorageBits, 8ULL));
+  uint64_t NumBytes = divideCeil(StorageBits, 8ULL);
   APInt Padded = Bits.zextOrTrunc(NumBytes * 8);
-  for (uint64_t I = 0; I < NumBytes; I += 4) {
-    uint32_t Word = 0;
-    for (unsigned Byte = 0; Byte != 4 && I + Byte < NumBytes; ++Byte)
-      Word |= Padded.lshr((I + Byte) * 8).trunc(8).getZExtValue()
-              << (Byte * 8);
-    Slots[Offset + I] = Word;
+  for (uint64_t I = 0; I < NumBytes; ++I) {
+    uint32_t Byte = Padded.extractBitsAsZExtValue(8, I * 8);
+    Slots[(Offset + I) / 4] |= Byte << (((Offset + I) % 4) * 8);
   }
 }
 
@@ -503,6 +489,21 @@ static void serializeMcasmInitializer(const Constant *C, const DataLayout &DL,
     return;
   }
 
+  if (const auto *CE = dyn_cast<ConstantExpr>(C)) {
+    if (CE->getOpcode() == Instruction::IntToPtr ||
+        CE->getOpcode() == Instruction::PtrToInt) {
+      if (const auto *CI = dyn_cast<ConstantInt>(CE->getOperand(0))) {
+        writeBitsToMcasmSlots(CI->getValue(), DL.getTypeStoreSizeInBits(Ty),
+                              Slots, Offset);
+        return;
+      }
+      if (DL.getTypeStoreSize(Ty) >= 4 &&
+          collectMcasmPointerInit(cast<Constant>(CE->getOperand(0)), DL, Offset,
+                                  AP, Entries))
+        return;
+    }
+  }
+
   if (collectMcasmPointerInit(C, DL, Offset, AP, Entries)) {
     return;
   }
@@ -543,6 +544,7 @@ static void serializeMcasmInitializer(const Constant *C, const DataLayout &DL,
                                 Offset + I * ElementSize, AP, Entries);
     return;
   }
+  report_fatal_error("mcasm: unsupported static initializer");
 }
 
 static SmallVector<McasmRuntimeStaticInitEntry, 4>
@@ -572,15 +574,20 @@ void McasmAsmPrinter::emitStartOfAsmFile(Module &M) {
   AndHelpers.clear();
   InlineAsmHelperIndexByKey.clear();
   InlineAsmCounter.clear();
+  if (auto *Flag = M.getModuleFlag(McasmABI::ModuleFlag)) {
+    auto *ABI = mdconst::dyn_extract<ConstantInt>(Flag);
+    if (!ABI || ABI->getZExtValue() != McasmABI::Version)
+      report_fatal_error("mcasm: incompatible C ABI, recompile all inputs");
+  }
+  OutStreamer->emitRawText((Twine("cabi ") + Twine(McasmABI::Version)).str());
   RuntimeStaticInits.clear();
   for (const GlobalVariable &GV : M.globals()) {
-    if (!GV.hasInitializer())
+    if (!GV.hasInitializer() || !GV.getInitializer()->needsRelocation())
       continue;
-    std::string Scratch;
-    bool NeedComma = false;
-    auto RuntimeEntries =
-        appendMcasmInitializer(GV.getInitializer(), M.getDataLayout(), Scratch,
-                               NeedComma, *this);
+    SmallVector<uint32_t, 64> Slots;
+    SmallVector<McasmRuntimeStaticInitEntry, 4> RuntimeEntries;
+    serializeMcasmInitializer(GV.getInitializer(), M.getDataLayout(), Slots, 0,
+                              *this, RuntimeEntries);
     if (RuntimeEntries.empty())
       continue;
     RuntimeStaticInits.push_back({&GV, std::move(RuntimeEntries)});
@@ -596,8 +603,7 @@ void McasmAsmPrinter::emitStartOfAsmFile(Module &M) {
   bool HasMainDefinition = llvm::any_of(M, [](const Function &F) {
     return !F.isDeclaration() && F.getName() == "main";
   });
-  bool NeedCustomStart = HasMainDefinition && !RuntimeStaticInits.empty();
-  if (HasMainDefinition && !NeedCustomStart)
+  if (HasMainDefinition)
     OutStreamer->emitRawText("#include \"_ll_crt\"");
   OutStreamer->emitRawText("");  // Blank line
 
@@ -646,46 +652,53 @@ void McasmAsmPrinter::emitStartOfAsmFile(Module &M) {
     OutStreamer->emitRawText("");  // Blank line after extern declarations
   }
 
-  if (NeedCustomStart) {
-    OutStreamer->emitRawText("// -- Begin function _start");
-    OutStreamer->emitRawText("_start:                                 // @_start");
-    OutStreamer->emitRawText("// %bb.0:");
-    for (const McasmRuntimeStaticInitRecord &Record : RuntimeStaticInits) {
-      OutStreamer->emitRawText(
-          (Twine("\tmov\tr0, ") + getSymbol(Record.GV)->getName()).str());
-      for (const McasmRuntimeStaticInitEntry &Entry : Record.Entries) {
-        std::string Dest = "[r0]";
-        if (Entry.Offset != 0)
-          Dest = (Twine("[r0+") + Twine(Entry.Offset) + "]").str();
+  // Each translation unit contributes an initializer. The pack builder
+  // runs them after loading all static slots, even for libraries without main.
+  if (!RuntimeStaticInits.empty()) {
+    auto Emit = [&](const Twine &Line) { OutStreamer->emitRawText(Line.str()); };
+    Emit("cinit");
+    for (const auto &Record : RuntimeStaticInits) {
+      Emit(Twine("\tmov\tr0, ") + getSymbol(Record.GV)->getName());
+      for (const auto &Entry : Record.Entries) {
         if (Entry.IsFunctionRef) {
-          OutStreamer->emitRawText(
-              (Twine("\tmovd\t") + Dest + ", " + Entry.Target).str());
+          if (Entry.Addend)
+            report_fatal_error("mcasm: function relocation with nonzero addend");
+          Emit(Twine("\tmovd\tr1, ") + Entry.Target);
+        } else {
+          Emit(Twine("\tmov\tr1, ") + Entry.Target);
+          Emit("\tmul\tr1, 4");
+          if (Entry.Addend)
+            Emit(Twine("\tadd\tr1, ") + Twine(Entry.Addend));
+        }
+        uint64_t Slot = Entry.Offset / 4;
+        auto Dest = [](uint64_t S) -> std::string {
+          return S ? (Twine("[r0+") + Twine(S) + "]").str() : "[r0]";
+        };
+        unsigned Shift = (Entry.Offset % 4) * 8;
+        if (!Shift) {
+          Emit(Twine("\tmov\t") + Dest(Slot) + ", r1");
           continue;
         }
-
-        OutStreamer->emitRawText((Twine("\tmov\tr1, ") + Entry.Target).str());
-        if (Entry.Addend != 0)
-          OutStreamer->emitRawText(
-              (Twine("\tadd\tr1, ") + Twine(Entry.Addend)).str());
-        OutStreamer->emitRawText((Twine("\tmov\t") + Dest + ", r1").str());
+        // A packed pointer overlaps two initialized slots. Preserve bytes on
+        // both sides. Floor division/remainder also handles signed word bits.
+        unsigned Factor = 1U << Shift;
+        Emit(Twine("\tmov\tr2, ") + Dest(Slot));
+        Emit(Twine("\trem\tr2, ") + Twine(Factor));
+        Emit("\tmov\tr3, r1");
+        Emit(Twine("\tmul\tr3, ") + Twine(Factor));
+        Emit("\tadd\tr2, r3");
+        Emit(Twine("\tmov\t") + Dest(Slot) + ", r2");
+        Emit(Twine("\tmov\tr2, ") + Dest(Slot + 1));
+        Emit(Twine("\tdiv\tr2, ") + Twine(Factor));
+        Emit(Twine("\tmul\tr2, ") + Twine(Factor));
+        Emit(Twine("\tdiv\tr1, ") + Twine(1U << (32 - Shift)));
+        Emit(Twine("\trem\tr1, ") + Twine(Factor));
+        Emit("\tadd\tr2, r1");
+        Emit(Twine("\tmov\t") + Dest(Slot + 1) + ", r2");
       }
     }
-    OutStreamer->emitRawText("\tmov\tr0, 0");
-    OutStreamer->emitRawText("\tmov\tr1, 0");
-    OutStreamer->emitRawText("\tcall\tmain");
-    OutStreamer->emitRawText(
-        "\tinline data modify storage std:vm ls0 set value {a: -1}");
-    OutStreamer->emitRawText(
-        "\tinline execute store result storage std:vm ls0.a int 1 run "
-        "scoreboard players get rax vm_regs");
-    OutStreamer->emitRawText(
-        "\tinline function _ll_shared:z/_start_0 with storage std:vm ls0");
-    OutStreamer->emitRawText("// -- End function");
-    OutStreamer->emitRawText("");
-    OutStreamer->emitRawText("export _ll_shared:z/_start_0:");
-    OutStreamer->emitRawText("    inline $return $(a)");
-    OutStreamer->emitRawText("\tret");
-    OutStreamer->emitRawText("");
+    Emit("\tret");
+    Emit("");
   }
 
   MCASM_DEBUG_LOG("DEBUG: McasmAsmPrinter::emitStartOfAsmFile completed\n");
@@ -1141,27 +1154,16 @@ void McasmAsmPrinter::emitGlobalVariable(const GlobalVariable *GV) {
   // mcasm syntax: static varname [val1, val2, ...]
   std::string Output = "static ";
 
-  std::string VarName;
-  if (shouldAnonymizeMcasmStaticData(GV))
-    VarName = getSymbol(GV)->getName().str();
-  else {
-    VarName = GV->getName().str();
-    if (!VarName.empty() && VarName[0] == '.')
-      VarName.erase(0, 1);
-    for (char &C : VarName) {
-      if (C == '.')
-        C = '_';
-    }
-  }
-
-  Output += VarName;
+  Output += getSymbol(GV)->getName().str();
+  Align Alignment = GV->getAlign().valueOrOne();
+  if (Alignment > Align(4))
+    Output += " align " + std::to_string(Alignment.value());
   Output += " [";
 
   const Constant *C = GV->getInitializer();
   bool NeedComma = false;
-  auto RuntimeEntries =
-      appendMcasmInitializer(C, GV->getParent()->getDataLayout(), Output,
-                             NeedComma, *this);
+  appendMcasmInitializer(C, GV->getParent()->getDataLayout(), Output, NeedComma,
+                          *this);
 
   Output += "]";
   OutStreamer->emitRawText(Output);

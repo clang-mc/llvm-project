@@ -20,9 +20,14 @@ declare void @llvm.va_end.p0(ptr)
 attributes #0 = { noinline nounwind optnone }
 
 ; CHECK-LABEL: take_int:
-; CHECK:      mov [rsp+[[FIRST:[0-9]+]]], r1
+; CHECK:      sub rsp, 10
+; CHECK:      mov [rsp+9], r7
+; CHECK:      mov [rsp+3], r1
+; CHECK-NEXT: mov [rsp+2], r0
 ; CHECK:      mov [[AP:r[0-9]+]], rsp
-; CHECK-NEXT: add [[AP]], [[FIRST]]
+; CHECK-NEXT: mul [[AP]], 4
+; CHECK-NEXT: add [[AP]], 12
 ; CHECK-NEXT: mov [rsp+{{[0-9]+}}], [[AP]]
 ; CHECK:      mov [[CUR:r[0-9]+]], [rsp+{{[0-9]+}}]
-; CHECK:      mov [[VAL:r[0-9]+]], {{\[}}[[CUR]]{{\]}}
+; CHECK:      div [[CUR]], 4
+; CHECK-NEXT: mov [[VAL:r[0-9]+]], {{\[}}[[CUR]]{{\]}}

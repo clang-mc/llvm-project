@@ -14,14 +14,15 @@
 //===----------------------------------------------------------------------===//
 
 #include "McasmSelectionDAGInfo.h"
+#include "McasmISelLowering.h"
 
 using namespace llvm;
 
 #define DEBUG_TYPE "mcasm-selectiondag-info"
 
-// Mcasm does not have custom memory opcodes
 bool McasmSelectionDAGInfo::isTargetMemoryOpcode(unsigned Opcode) const {
-  return false;
+  return Opcode == McasmISD::SLOT_LOAD || Opcode == McasmISD::SLOT_STORE ||
+         Opcode == McasmISD::SLOT_UPDATE;
 }
 
 // Mcasm does not support strict FP
