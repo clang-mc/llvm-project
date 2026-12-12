@@ -20,9 +20,13 @@ f:
   ret i32 0
 }
 
+; Unsigned order becomes signed order after toggling both sign bits.
 ; CHECK-LABEL: br_ugt:
-; CHECK: call __bit_xor
-; CHECK: call __bit_xor
+; CHECK-DAG: add r0, -2147483648
+; CHECK-DAG: add r1, -2147483648
+; CHECK: jle r0, r1,
 ;
 ; CHECK-LABEL: br_samesign_ugt:
-; CHECK-NOT: call __bit_xor
+; CHECK-NOT: -2147483648
+; CHECK-NOT: call
+; CHECK: jle r0, r1,

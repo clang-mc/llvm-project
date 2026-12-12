@@ -65,10 +65,10 @@ enum NodeType : unsigned {
   /// Wrapper for a function address - requires MOVD instead of MOV.
   FunctionWrapper,
 
-  /// NEG_BOOL_MASK: Takes a boolean (0 or 1) i32, returns 0 or 0xFFFFFFFF.
-  /// Used in branchless SELECT to prevent DAGCombine from re-recognizing the
-  /// arithmetic as SELECT (which would cause an infinite re-legalization loop).
-  NEG_BOOL_MASK,
+  // Scoreboard division rounds down. With positive divisors the remainder
+  // is always nonnegative, even for negative dividends.
+  FLOOR_DIV,
+  FLOOR_REM,
 
   /// SETCC_DIA: (lhs, rhs, cc) → 0 or 1 via conditional-jump diamond.
   /// Lowered by EmitInstrWithCustomInserter to SETCC32rri pseudo.
@@ -86,6 +86,10 @@ public:
   const char *getTargetNodeName(unsigned Opcode) const override;
 
   SDValue LowerOperation(SDValue Op, SelectionDAG &DAG) const override;
+
+  bool isIntDivCheap(EVT VT, AttributeList) const override {
+    return VT == MVT::i32;
+  }
 
   SDValue PerformDAGCombine(SDNode *N, DAGCombinerInfo &DCI) const override;
   void ReplaceNodeResults(SDNode *N, SmallVectorImpl<SDValue> &Results,
@@ -181,11 +185,12 @@ private:
   SDValue lowerBR_CC(SDValue Op, SelectionDAG &DAG) const;
   SDValue lowerSETCC(SDValue Op, SelectionDAG &DAG) const;
   SDValue lowerSELECT(SDValue Op, SelectionDAG &DAG) const;
-  SDValue lowerSHLParts(SDValue Op, SelectionDAG &DAG) const;
-  SDValue lowerSRLParts(SDValue Op, SelectionDAG &DAG) const;
-  SDValue lowerSRAParts(SDValue Op, SelectionDAG &DAG) const;
-  SDValue lowerCTTZ(SDValue Op, SelectionDAG &DAG) const;
-  SDValue lowerCTLZ(SDValue Op, SelectionDAG &DAG) const;
+  SDValue lowerShiftParts(SDValue Op, SelectionDAG &DAG) const;
+  SDValue lowerFunnelShift(SDValue Op, SelectionDAG &DAG) const;
+  SDValue lowerCountZeros(SDValue Op, SelectionDAG &DAG) const;
+  SDValue lowerSignedDivRem(SDValue Op, SelectionDAG &DAG) const;
+  SDValue lowerUnsignedDivRem(SDValue Op, SelectionDAG &DAG) const;
+  SDValue lowerMulHigh(SDValue Op, SelectionDAG &DAG) const;
   SDValue lowerCTPOP(SDValue Op, SelectionDAG &DAG) const;
   SDValue lowerVASTART(SDValue Op, SelectionDAG &DAG) const;
   SDValue lowerVACOPY(SDValue Op, SelectionDAG &DAG) const;
@@ -202,10 +207,7 @@ private:
   SDValue LowerI32BitLibCall(SDValue Op, SelectionDAG &DAG, StringRef Name,
                              ArrayRef<SDValue> Args) const;
 
-  // Native lowering of i32 bit-ops with a constant operand (no libcall).
-  // These emit native mul/div/add/sub sequences so that constant masks and
-  // constant shift amounts do not incur a __bit_* libcall.  See
-  // McasmISelLowering.cpp for the exact arithmetic identities.
+  // Shifts and bit masks expressed in native scoreboard arithmetic.
   SDValue lowerI32Shift(SDValue Op, SelectionDAG &DAG) const;
   SDValue lowerI32AndOrXor(SDValue Op, SelectionDAG &DAG) const;
 };

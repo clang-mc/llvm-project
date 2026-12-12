@@ -32,6 +32,7 @@
 #include "llvm/MC/MCAsmBackend.h"
 #include "llvm/Support/FormattedStream.h"
 #include "llvm/Support/Errc.h"
+#include "llvm/Support/MathExtras.h"
 #include "McasmTargetObjectFile.h"
 #include "McasmMachineFunctionInfo.h"
 #include "llvm/CodeGen/TargetPassConfig.h"
@@ -48,8 +49,9 @@
 using namespace llvm;
 
 namespace {
-// Minimal TTI implementation for Mcasm
+// Target costs for the scalar, scoreboard-based runtime.
 class McasmTTIImpl : public BasicTTIImplBase<McasmTTIImpl> {
+  using TTI = TargetTransformInfo;
   using BaseT = BasicTTIImplBase<McasmTTIImpl>;
   friend BaseT;
 
@@ -63,6 +65,93 @@ public:
   explicit McasmTTIImpl(const McasmTargetMachine *TM, const Function &F)
       : BaseT(TM, F.getDataLayout()), ST(TM->getSubtargetImpl(F)),
         TLI(ST->getTargetLowering()) {}
+
+  // The generic TTI assumes eight vector registers. Mcasm only has
+  // scalar scores, so SLP cannot amortize an expensive scalar operation
+  // by packing independent instances into a vector.
+  unsigned getNumberOfRegisters(unsigned ClassID) const override {
+    if (ClassID == getRegisterClassForType(/*Vector=*/true))
+      return 0;
+    return BaseT::getNumberOfRegisters(ClassID);
+  }
+
+  InstructionCost getArithmeticInstrCost(
+      unsigned Opcode, Type *Ty, TTI::TargetCostKind CostKind,
+      TTI::OperandValueInfo Opd1Info = {TTI::OK_AnyValue, TTI::OP_None},
+      TTI::OperandValueInfo Opd2Info = {TTI::OK_AnyValue, TTI::OP_None},
+      ArrayRef<const Value *> Args = {},
+      const Instruction *CxtI = nullptr) const override {
+    // Estimate executed scoreboard operations. Keep code size estimates
+    // separate: the body of a shared runtime helper is emitted only once.
+    if (CostKind == TTI::TCK_RecipThroughput || CostKind == TTI::TCK_Latency) {
+      if (Ty->isIntegerTy(64)) {
+        switch (Opcode) {
+        case Instruction::Mul:
+          return 32;
+        case Instruction::Add:
+        case Instruction::Sub:
+          return 10;
+        case Instruction::Shl:
+        case Instruction::LShr:
+        case Instruction::AShr:
+          return Opd2Info.isConstant() ? 6 : 54;
+        default:
+          break;
+        }
+      }
+      if (Ty->isIntegerTy(32)) {
+        switch (Opcode) {
+        case Instruction::And:
+        case Instruction::Or:
+        case Instruction::Xor:
+          if (Opd1Info.isConstant() || Opd2Info.isConstant()) {
+            for (const Value *V : Args) {
+              auto *C = dyn_cast<ConstantInt>(V);
+              if (!C || !C->getType()->isIntegerTy(32))
+                continue;
+              if ((Opcode == Instruction::And && C->getValue().isMask()) ||
+                  (Opcode == Instruction::Xor && C->isMinValue(true)))
+                return 1;
+              uint32_t Mask = C->getZExtValue();
+              if (llvm::popcount(Mask & ~(Mask << 1)) > 4)
+                return 200;
+            }
+            return 5;
+          }
+          if (auto *BO = dyn_cast_or_null<BinaryOperator>(CxtI)) {
+            if (BO->getOpcode() == Opcode && BO->getType() == Ty &&
+                BO->getParent() && BO->getFunction() && BO->getModule()) {
+              uint32_t Common = getMcasmBitOverlap(*BO);
+              if (Opcode == Instruction::Xor)
+                Common &= 0x7fffffff;
+              unsigned Bits = llvm::popcount(Common);
+              if (!Bits)
+                return 1;
+              if (Bits == 1 || (Bits <= McasmMaxInlineBits &&
+                                !BO->getFunction()->hasOptSize()))
+                return 8 * Bits;
+            }
+          }
+          return 200;
+        case Instruction::Shl:
+        case Instruction::AShr:
+          return Opd2Info.isConstant() ? 1 : 32;
+        case Instruction::LShr:
+          return Opd2Info.isConstant() ? 4 : 40;
+        case Instruction::UDiv:
+        case Instruction::URem:
+          return Opd2Info.isConstant() ? 16 : 24;
+        case Instruction::SDiv:
+        case Instruction::SRem:
+          return Opd2Info.isConstant() ? 6 : 10;
+        default:
+          break;
+        }
+      }
+    }
+    return BaseT::getArithmeticInstrCost(Opcode, Ty, CostKind, Opd1Info,
+                                         Opd2Info, Args, CxtI);
+  }
 };
 } // end anonymous namespace
 

@@ -20,9 +20,11 @@
 #include "llvm/PassInfo.h"
 #include "llvm/Support/CodeGen.h"
 #include "llvm/Target/TargetMachine.h"
+#include <cstdint>
 
 namespace llvm {
 
+class BinaryOperator;
 class FunctionPass;
 class InstructionSelector;
 class Pass;
@@ -37,6 +39,13 @@ FunctionPass *createMcasmISelDag(McasmTargetMachine &TM, CodeGenOptLevel OptLeve
 
 /// This pass initializes a global base register for PIC on x86-32.
 FunctionPass *createMcasmGlobalBaseRegPass();
+
+// Beyond a byte of overlap the inline sequence approaches the cost of a
+// shared bitwise runtime helper.
+constexpr unsigned McasmMaxInlineBits = 8;
+
+/// Return a conservative mask of bits that both i32 operands can set.
+uint32_t getMcasmBitOverlap(const BinaryOperator &BO);
 
 /// Lower i32 bit operations to software helper calls (bit_calc defaults).
 Pass *createMcasmLowerBitOpsPass();

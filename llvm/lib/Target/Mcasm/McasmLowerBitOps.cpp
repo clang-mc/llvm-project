@@ -7,19 +7,36 @@
 //===----------------------------------------------------------------------===//
 
 #include "Mcasm.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/PatternMatch.h"
 #include "llvm/IR/Type.h"
 #include "llvm/Pass.h"
 #include "llvm/Support/CommandLine.h"
+#include "llvm/Support/KnownBits.h"
+#include "llvm/Support/MathExtras.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 
 using namespace llvm;
+
+uint32_t llvm::getMcasmBitOverlap(const BinaryOperator &BO) {
+  assert(BO.getType()->isIntegerTy(32) && BO.isBitwiseLogicOp());
+  if (BO.getOpcode() == Instruction::Or &&
+      cast<PossiblyDisjointInst>(BO).isDisjoint())
+    return 0;
+  SimplifyQuery Q(BO.getModule()->getDataLayout(), &BO);
+  WithCache<const Value *> L(BO.getOperand(0)), R(BO.getOperand(1));
+  if (haveNoCommonBitsSet(L, R, Q))
+    return 0;
+  return (~(L.getKnownBits(Q).Zero | R.getKnownBits(Q).Zero)).getZExtValue();
+}
 
 namespace {
 
@@ -47,11 +64,6 @@ static bool isRuntimeFunctionName(StringRef N) {
 static FunctionCallee getFn(Module &M, StringRef Name, Type *RetTy,
                             ArrayRef<Type *> Args) {
   return M.getOrInsertFunction(Name, FunctionType::get(RetTy, Args, false));
-}
-
-static bool isAllOnesI32(Value *V) {
-  auto *CI = dyn_cast<ConstantInt>(V);
-  return CI && CI->getType()->isIntegerTy(32) && CI->isMinusOne();
 }
 
 // i32 bit-ops with a compile-time constant operand are lowered natively by the
@@ -131,8 +143,8 @@ static Value *buildBranchFriendlyAbs(Instruction &InsertBefore, Value *X,
   IRBuilder<> ThenBuilder(ThenBB->getTerminator());
   Value *NegX = ThenBuilder.CreateNeg(X, X->getName() + ".neg", IntMinIsPoison);
 
-  auto *Phi =
-      PHINode::Create(ITy, 2, X->getName() + ".abs", &InsertBefore);
+  auto *Phi = PHINode::Create(ITy, 2, X->getName() + ".abs",
+                              InsertBefore.getIterator());
   Phi->addIncoming(NegX, ThenBB);
   Phi->addIncoming(X, ElseBB);
   return Phi;
@@ -277,11 +289,143 @@ static Value *branchifySelect(SelectInst &Sel) {
   BasicBlock *ElseBB = nullptr;
   SplitBlockAndInsertIfThenElse(Sel.getCondition(), &Sel, &ThenBB, &ElseBB);
 
-  auto *Phi =
-      PHINode::Create(Sel.getType(), 2, Sel.getName() + ".branch", &Sel);
+  auto *Phi = PHINode::Create(Sel.getType(), 2, Sel.getName() + ".branch",
+                              Sel.getIterator());
   Phi->addIncoming(Sel.getTrueValue(), ThenBB);
   Phi->addIncoming(Sel.getFalseValue(), ElseBB);
   return Phi;
+}
+
+// Extract the masked portion using two shifts that share the same scale.
+// Using an arithmetic shift is safe because the left shift or low-bit mask
+// discards sign extension, including for shifts by 0 and 31.
+static Value *tryVariableMask(IRBuilder<> &B, Value *X, Value *Mask) {
+  using namespace PatternMatch;
+  Value *N = nullptr;
+  if (match(Mask, m_Shl(m_One(), m_Value(N))))
+    return B.CreateShl(B.CreateAnd(B.CreateAShr(X, N), 1), N);
+  if (match(Mask, m_Shl(m_AllOnes(), m_Value(N))))
+    return B.CreateShl(B.CreateAShr(X, N), N);
+  if (match(Mask, m_Not(m_Shl(m_AllOnes(), m_Value(N)))) ||
+      match(Mask, m_Add(m_Shl(m_One(), m_Value(N)), m_AllOnes())) ||
+      match(Mask, m_Sub(m_Shl(m_One(), m_Value(N)), m_One())))
+    return B.CreateSub(X, B.CreateShl(B.CreateAShr(X, N), N));
+  return nullptr;
+}
+
+// Replace bitwise operations while the operands still expose known bits.
+static Value *tryNativeBitOp(BinaryOperator &BO) {
+  if (!BO.getType()->isIntegerTy(32) || hasNativeConstBitOp(&BO))
+    return nullptr;
+  IRBuilder<> B(&BO);
+  Value *L = BO.getOperand(0), *R = BO.getOperand(1);
+  if (BO.getOpcode() == Instruction::Shl) {
+    if (computeKnownBits(R, SimplifyQuery(BO.getModule()->getDataLayout(), &BO))
+            .countMaxActiveBits() <= 1)
+      return B.CreateMul(L, B.CreateAdd(R, B.getInt32(1)));
+    return nullptr;
+  }
+  assert(BO.isBitwiseLogicOp());
+
+  // Only one XOR result bit is observed (e.g. the sign of a float).
+  // Clear lower bits to prevent carries into the observed bit.
+  if (BO.getOpcode() == Instruction::Xor && BO.hasOneUse()) {
+    auto *User = dyn_cast<BinaryOperator>(*BO.user_begin());
+    if (User && User->getOpcode() == Instruction::And) {
+      auto *Mask = dyn_cast<ConstantInt>(User->getOperand(1));
+      if (Mask && Mask->getValue().isPowerOf2())
+        return Mask->isOne()
+                   ? B.CreateAdd(L, R)
+                   : B.CreateAdd(B.CreateAnd(L, Mask), B.CreateAnd(R, Mask));
+    }
+  }
+
+  uint32_t Overlap = getMcasmBitOverlap(BO);
+  if (!Overlap)
+    return BO.getOpcode() == Instruction::And ? B.getInt32(0)
+                                              : B.CreateAdd(L, R);
+  // OR = L + R - (L & R), XOR = L + R - 2*(L & R). The top
+  // overlap bit contributes nothing to the XOR correction modulo 2^32.
+  if (BO.getOpcode() == Instruction::Xor) {
+    Overlap &= 0x7fffffff;
+    if (!Overlap)
+      return B.CreateAdd(L, R);
+  }
+
+  Value *Common = tryVariableMask(B, L, R);
+  if (!Common)
+    Common = tryVariableMask(B, R, L);
+  if (!Common) {
+    unsigned Bits = llvm::popcount(Overlap);
+    if (Bits > McasmMaxInlineBits ||
+        (BO.getFunction()->hasOptSize() && Bits > 1))
+      return nullptr;
+    // For a small overlap compute just the common digits. Scale one
+    // operand to 0 or 1, leaving the other at its original bit position.
+    Common = B.getInt32(0);
+    while (Overlap) {
+      unsigned Index = llvm::countr_zero(Overlap);
+      uint32_t Mask = 1u << Index;
+      Value *Bit = B.CreateAnd(B.CreateLShr(R, Index), 1);
+      Common = B.CreateAdd(Common, B.CreateMul(B.CreateAnd(L, Mask), Bit));
+      Overlap &= Overlap - 1;
+    }
+  }
+  if (BO.getOpcode() == Instruction::And)
+    return Common;
+  if (BO.getOpcode() == Instruction::Xor)
+    Common = B.CreateAdd(Common, Common);
+  return B.CreateSub(B.CreateAdd(L, R), Common);
+}
+
+// Recognize trunc((zext A * zext B) >> S) before type legalization
+// splits the product. Two 15-bit digits per input keep both partial
+// products and the sum of cross products plus carry below INT_MAX.
+// This covers fixed-point math and the 24-bit significands of binary32.
+static bool lowerScaledProduct(TruncInst &Trunc, const DataLayout &DL) {
+  if (!Trunc.getType()->isIntegerTy(32))
+    return false;
+  auto *Shift = dyn_cast<BinaryOperator>(Trunc.getOperand(0));
+  if (!Shift || Shift->getOpcode() != Instruction::LShr ||
+      !Shift->getType()->isIntegerTy(64) || !Shift->hasOneUse())
+    return false;
+  auto *Amount = dyn_cast<ConstantInt>(Shift->getOperand(1));
+  auto *Mul = dyn_cast<BinaryOperator>(Shift->getOperand(0));
+  if (!Amount || Amount->getZExtValue() < 15 || Amount->getZExtValue() >= 60 ||
+      !Mul || Mul->getOpcode() != Instruction::Mul || !Mul->hasOneUse())
+    return false;
+  auto *A = dyn_cast<ZExtInst>(Mul->getOperand(0));
+  auto *B = dyn_cast<ZExtInst>(Mul->getOperand(1));
+  if (!A || !B || A->getSrcTy() != Trunc.getType() ||
+      B->getSrcTy() != Trunc.getType())
+    return false;
+  Value *X = A->getOperand(0), *Y = B->getOperand(0);
+  SimplifyQuery Q(DL, &Trunc);
+  if (computeKnownBits(X, Q).countMaxActiveBits() > 30 ||
+      computeKnownBits(Y, Q).countMaxActiveBits() > 30)
+    return false;
+
+  IRBuilder<> IR(&Trunc);
+  Value *XL = IR.CreateAnd(X, 32767), *XH = IR.CreateLShr(X, 15);
+  Value *YL = IR.CreateAnd(Y, 32767), *YH = IR.CreateLShr(Y, 15);
+  Value *Carry = IR.CreateLShr(IR.CreateMul(XL, YL), 15);
+  Value *Cross = IR.CreateAdd(IR.CreateMul(XH, YL), IR.CreateMul(XL, YH));
+  Cross = IR.CreateAdd(Cross, Carry);
+  Value *High = IR.CreateMul(XH, YH);
+  unsigned S = Amount->getZExtValue();
+  Value *Result;
+  if (S < 30)
+    Result =
+        IR.CreateAdd(IR.CreateShl(High, 30 - S), IR.CreateLShr(Cross, S - 15));
+  else
+    Result =
+        IR.CreateLShr(IR.CreateAdd(High, IR.CreateLShr(Cross, 15)), S - 30);
+
+  Trunc.replaceAllUsesWith(Result);
+  Trunc.eraseFromParent();
+  Shift->eraseFromParent();
+  Mul->eraseFromParent();
+  return true;
 }
 
 bool McasmLowerBitOpsPass::runOnModule(Module &M) {
@@ -297,12 +441,6 @@ bool McasmLowerBitOpsPass::runOnModule(Module &M) {
   FunctionCallee BitAnd = getFn(M, "__bit_and", I32, {I32, I32});
   FunctionCallee BitOr = getFn(M, "__bit_or", I32, {I32, I32});
   FunctionCallee BitXor = getFn(M, "__bit_xor", I32, {I32, I32});
-  FunctionCallee BitNot = getFn(M, "__bit_not", I32, {I32});
-  FunctionCallee BitShl = getFn(M, "__bit_shl", I32, {I32, I32});
-  FunctionCallee BitShr = getFn(M, "__bit_shr", I32, {I32, I32});
-  FunctionCallee BitSar = getFn(M, "__bit_sar", I32, {I32, I32});
-  FunctionCallee AddDi3 = getFn(M, "__adddi3", I64, {I64, I64});
-  FunctionCallee SubDi3 = getFn(M, "__subdi3", I64, {I64, I64});
 
   // Keep subword loads in IR so SelectionDAG lowering can preserve byte
   // semantics. Rewrite subword stores here into explicit i32 RMW sequences to
@@ -337,8 +475,18 @@ bool McasmLowerBitOpsPass::runOnModule(Module &M) {
 
     SmallVector<SelectInst *, 32> SelectsToBranchify;
     SmallVector<Instruction *, 16> AbsToBranchify;
+    SmallVector<BinaryOperator *, 8> BitOps;
     for (BasicBlock &BB : F) {
-      for (Instruction &I : BB) {
+      for (Instruction &I : make_early_inc_range(BB)) {
+        if (auto *Trunc = dyn_cast<TruncInst>(&I)) {
+          Changed |= lowerScaledProduct(*Trunc, M.getDataLayout());
+          continue;
+        }
+
+        if (auto *BO = dyn_cast<BinaryOperator>(&I))
+          if (BO->isBitwiseLogicOp() || BO->getOpcode() == Instruction::Shl)
+            BitOps.push_back(BO);
+
         if (auto *Sel = dyn_cast<SelectInst>(&I)) {
           if (Sel->getType()->isIntegerTy(32) || Sel->getType()->isIntegerTy(64))
             SelectsToBranchify.push_back(Sel);
@@ -357,6 +505,16 @@ bool McasmLowerBitOpsPass::runOnModule(Module &M) {
           AbsToBranchify.push_back(&I);
           continue;
         }
+      }
+    }
+
+    // Visit consumers first so that masks and shifts on their inputs are
+    // still visible to ValueTracking.
+    for (BinaryOperator *BO : reverse(BitOps)) {
+      if (Value *V = tryNativeBitOp(*BO)) {
+        BO->replaceAllUsesWith(V);
+        BO->eraseFromParent();
+        Changed = true;
       }
     }
 
@@ -473,8 +631,9 @@ bool McasmLowerBitOpsPass::runOnModule(Module &M) {
           if (!Valid)
             continue;
 
-          auto *NarrowPhi = PHINode::Create(
-              SrcTy, Phi->getNumIncomingValues(), Phi->getName() + ".narrow", Phi);
+          auto *NarrowPhi =
+              PHINode::Create(SrcTy, Phi->getNumIncomingValues(),
+                              Phi->getName() + ".narrow", Phi->getIterator());
           for (unsigned Idx = 0; Idx < Phi->getNumIncomingValues(); ++Idx) {
             Value *InV = Phi->getIncomingValue(Idx);
             Value *Src = nullptr;
@@ -488,8 +647,7 @@ bool McasmLowerBitOpsPass::runOnModule(Module &M) {
                   Phi->getIncomingBlock(Idx));
             }
           }
-          Instruction *InsertPt = Phi->getParent()->getFirstNonPHI();
-          IRBuilder<> B(InsertPt);
+          IRBuilder<> B(Phi->getParent(), Phi->getParent()->getFirstNonPHIIt());
           Value *Wide = B.CreateSExt(NarrowPhi, I64);
           Phi->replaceAllUsesWith(Wide);
           PhisToErase.push_back(Phi);
@@ -497,68 +655,19 @@ bool McasmLowerBitOpsPass::runOnModule(Module &M) {
           continue;
         }
 
+        // Leave shifts and wide arithmetic visible to SelectionDAG, which
+        // shares shift factors and computes carries across the two words.
         auto *BO = dyn_cast<BinaryOperator>(&I);
-        if (!BO)
+        if (!BO || !BO->isBitwiseLogicOp() || !BO->getType()->isIntegerTy(32) ||
+            hasNativeConstBitOp(BO) || BO->use_empty())
           continue;
 
+        FunctionCallee Helper = BO->getOpcode() == Instruction::And  ? BitAnd
+                                : BO->getOpcode() == Instruction::Or ? BitOr
+                                                                     : BitXor;
         IRBuilder<> B(BO);
-        Value *L = BO->getOperand(0);
-        Value *R = BO->getOperand(1);
-        Value *NewV = nullptr;
-
-        if (BO->getType()->isIntegerTy(64)) {
-          switch (BO->getOpcode()) {
-          case Instruction::Add:
-            NewV = B.CreateCall(AddDi3, {L, R});
-            break;
-          case Instruction::Sub:
-            NewV = B.CreateCall(SubDi3, {L, R});
-            break;
-          default:
-            break;
-          }
-        } else if (!BO->getType()->isIntegerTy(32)) {
-          continue;
-        }
-
-        if (!NewV) {
-          if (!BO->getType()->isIntegerTy(32))
-            continue;
-          // Leave constant-operand bit-ops for native backend lowering.
-          if (hasNativeConstBitOp(BO))
-            continue;
-          switch (BO->getOpcode()) {
-          case Instruction::And:
-            NewV = B.CreateCall(BitAnd, {L, R});
-            break;
-          case Instruction::Or:
-            NewV = B.CreateCall(BitOr, {L, R});
-            break;
-          case Instruction::Xor:
-            if (isAllOnesI32(L))
-              NewV = B.CreateCall(BitNot, {R});
-            else if (isAllOnesI32(R))
-              NewV = B.CreateCall(BitNot, {L});
-            else
-              NewV = B.CreateCall(BitXor, {L, R});
-            break;
-          case Instruction::Shl:
-            NewV = B.CreateCall(BitShl, {L, R});
-            break;
-          case Instruction::LShr:
-            NewV = B.CreateCall(BitShr, {L, R});
-            break;
-          case Instruction::AShr:
-            NewV = B.CreateCall(BitSar, {L, R});
-            break;
-          default:
-            break;
-          }
-        }
-
-        if (!NewV)
-          continue;
-        BO->replaceAllUsesWith(NewV);
+        BO->replaceAllUsesWith(
+            B.CreateCall(Helper, {BO->getOperand(0), BO->getOperand(1)}));
         ToErase.push_back(BO);
         Changed = true;
       }

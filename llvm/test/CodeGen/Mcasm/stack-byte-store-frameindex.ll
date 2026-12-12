@@ -22,13 +22,17 @@ define i32 @main() #0 {
 
 attributes #0 = { noinline nounwind optnone }
 
-; The byte store (store i8 0) is expanded to a native word read-modify-write
-; using mul/div instead of __bit_* libcalls, which uses a few extra stack
-; slots at -O0 and shifts the struct field offsets accordingly.  The frame
-; index + offset addressing for the struct fields must still be correct.
+; The byte store expands to a word read-modify-write without spills.
+; Check that the cap field is addressed relative to the base of the struct
+; and is still read through that same pointer after the byte store.
 ; CHECK-LABEL: main:
-; CHECK:      sub rsp,
-; CHECK:      add [[CAP:r[0-9]+]], 20
-; CHECK:      mov {{.*}}, [[CAP]]
-; CHECK:      mov {{\[}}[[CAP]]{{\]}}, 64
-; CHECK:      mov rax, [{{.*}}]
+; CHECK:      mov [rsp], [[BUF:r[0-9]+]]
+; CHECK:      mov [[CAP:r[0-9]+]], rsp
+; CHECK-NEXT: add [[CAP]], 4
+; CHECK-NEXT: mov {{\[}}[[CAP]]{{\]}}, 64
+; CHECK:      mov [[PTR:r[0-9]+]], [rsp]
+; CHECK-NEXT: mov [[WORD:r[0-9]+]], {{\[}}[[PTR]]{{\]}}
+; CHECK-NEXT: div [[WORD]], 256
+; CHECK-NEXT: mul [[WORD]], 256
+; CHECK-NEXT: mov {{\[}}[[PTR]]{{\]}}, [[WORD]]
+; CHECK:      mov rax, {{\[}}[[CAP]]{{\]}}

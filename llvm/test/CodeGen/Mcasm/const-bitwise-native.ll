@@ -1,8 +1,11 @@
 ; RUN: llc -mtriple=mcasm -o - %s | FileCheck %s
+; RUN: opt -passes="print<cost-model>" -disable-output %s 2>&1 | FileCheck %s --check-prefix=COST
 ;
 ; Constant-operand bitwise ops must lower to native mul/div/add/sub instead of
-; __bit_* software libcalls (see TASK-backend-bitwise-lowering).  Variable
-; shift amounts still use the libcalls.
+; __bit_* software libcalls. Variable shifts use a split power-of-two scale.
+
+target datalayout = "e-p:32:32-i8:8:8-i16:16:16-i32:32:32-i64:32-f32:32-f64:32-a:0:32-n32"
+target triple = "mcasm"
 
 ; A constant left shift is a native multiply by 2^n.
 ; CHECK-LABEL: shl_const:
@@ -31,8 +34,10 @@ define i32 @sra_const(i32 %x) {
   ret i32 %r
 }
 
-; A constant low-bit mask lowers to shift+arithmetic, no __bit_and.
+; A positive power-of-two floor remainder extracts low bits even for negative X.
+; COST: cost of 1 for instruction: {{.*}}and i32 %x, 2047
 ; CHECK-LABEL: and_lowmask:
+; CHECK: rem {{r[a-z0-9]+}}, 2048
 ; CHECK-NOT: __bit_and
 define i32 @and_lowmask(i32 %x) {
   %r = and i32 %x, 2047
@@ -65,15 +70,19 @@ define i32 @bit_not(i32 %x) {
   ret i32 %r
 }
 
-; A variable shift amount keeps using the software libcall.
 ; CHECK-LABEL: shl_var:
-; CHECK: call __bit_shl
+; CHECK-NOT: call
+; CHECK: mul {{.*}}, 65535
+; CHECK: mul {{.*}}, r
+; CHECK-NOT: call
+; CHECK: ret
 define i32 @shl_var(i32 %x, i32 %n) {
   %r = shl i32 %x, %n
   ret i32 %r
 }
 
 ; A variable-variable AND keeps using the software libcall.
+; COST: cost of 200 for instruction: {{.*}}and i32 %x, %y
 ; CHECK-LABEL: and_var:
 ; CHECK: call __bit_and
 define i32 @and_var(i32 %x, i32 %y) {

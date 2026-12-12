@@ -436,12 +436,12 @@ def MUL32mi : Ii32<0x69, MRM0m, (outs), (ins i32mem:$dst, i32imm:$src),
 // From clang-mc.wiki/ZH_Instruction-Set.md:
 //   DIV RAX, R0  → RAX = RAX ÷ R0
 //   DIV RAX, 2   → RAX = RAX ÷ 2
-// Result is truncated (rounds toward zero)
+// The scoreboard rounds toward negative infinity.
 
 // DIV - Register by Register
 def DIV32rr : I<0xF6, MRMDestReg, (outs GR32:$dst), (ins GR32:$src1, GR32:$src2),
                 "div\t$dst, $src2",
-                [(set GR32:$dst, (sdiv GR32:$src1, GR32:$src2))]> {
+                [(set GR32:$dst, (McasmFloorDiv GR32:$src1, GR32:$src2))]> {
   let Constraints = "$src1 = $dst";
 }
 
@@ -449,26 +449,26 @@ def DIV32rr : I<0xF6, MRMDestReg, (outs GR32:$dst), (ins GR32:$src1, GR32:$src2)
 // Use unique opcode and MRM to avoid conflicts
 def DIV32ri : Ii32<0xF7, MRM7r, (outs GR32:$dst), (ins GR32:$src1, i32imm:$src2),
                    "div\t$dst, $src2",
-                   [(set GR32:$dst, (sdiv GR32:$src1, imm:$src2))]> {
+                   [(set GR32:$dst, (McasmFloorDiv GR32:$src1, imm:$src2))]> {
   let Constraints = "$src1 = $dst";
 }
 
 // DIV - Register by Memory
 def DIV32rm : I<0xF6, MRMSrcMem, (outs GR32:$dst), (ins GR32:$src1, i32mem:$src2),
                 "div\t$dst, $src2",
-                [(set GR32:$dst, (sdiv GR32:$src1, (load addr:$src2)))]> {
+                [(set GR32:$dst, (McasmFloorDiv GR32:$src1, (load addr:$src2)))]> {
   let Constraints = "$src1 = $dst";
 }
 
 // DIV - Memory by Register (read-modify-write)
 def DIV32mr : I<0xF6, MRMDestMem, (outs), (ins i32mem:$dst, GR32:$src),
                 "div\t$dst, $src",
-                [(store (sdiv (load addr:$dst), GR32:$src), addr:$dst)]>;
+                [(store (McasmFloorDiv (load addr:$dst), GR32:$src), addr:$dst)]>;
 
 // DIV - Memory by Immediate (read-modify-write)
 def DIV32mi : Ii32<0xF6, MRM7m, (outs), (ins i32mem:$dst, i32imm:$src),
                    "div\t$dst, $src",
-                   [(store (sdiv (load addr:$dst), (i32 imm:$src)), addr:$dst)]>;
+                   [(store (McasmFloorDiv (load addr:$dst), (i32 imm:$src)), addr:$dst)]>;
 
 //===----------------------------------------------------------------------===//
 // REM - Signed Integer Remainder instruction
@@ -478,38 +478,38 @@ def DIV32mi : Ii32<0xF6, MRM7m, (outs), (ins i32mem:$dst, i32imm:$src),
 // From clang-mc.wiki/ZH_Instruction-Set.md:
 //   REM RAX, R0  → RAX = RAX % R0 (signed)
 //   REM RAX, 2   → RAX = RAX % 2
-// Result sign matches the dividend (truncated division remainder).
+// The nonzero remainder has the sign of the divisor.
 
 // REM - Register by Register
 def REM32rr : I<0xF8, MRMDestReg, (outs GR32:$dst), (ins GR32:$src1, GR32:$src2),
                 "rem\t$dst, $src2",
-                [(set GR32:$dst, (srem GR32:$src1, GR32:$src2))]> {
+                [(set GR32:$dst, (McasmFloorRem GR32:$src1, GR32:$src2))]> {
   let Constraints = "$src1 = $dst";
 }
 
 // REM - Register by Immediate
 def REM32ri : Ii32<0xF9, MRM7r, (outs GR32:$dst), (ins GR32:$src1, i32imm:$src2),
                    "rem\t$dst, $src2",
-                   [(set GR32:$dst, (srem GR32:$src1, imm:$src2))]> {
+                   [(set GR32:$dst, (McasmFloorRem GR32:$src1, imm:$src2))]> {
   let Constraints = "$src1 = $dst";
 }
 
 // REM - Register by Memory
 def REM32rm : I<0xF8, MRMSrcMem, (outs GR32:$dst), (ins GR32:$src1, i32mem:$src2),
                 "rem\t$dst, $src2",
-                [(set GR32:$dst, (srem GR32:$src1, (load addr:$src2)))]> {
+                [(set GR32:$dst, (McasmFloorRem GR32:$src1, (load addr:$src2)))]> {
   let Constraints = "$src1 = $dst";
 }
 
 // REM - Memory by Register (read-modify-write)
 def REM32mr : I<0xF8, MRMDestMem, (outs), (ins i32mem:$dst, GR32:$src),
                 "rem\t$dst, $src",
-                [(store (srem (load addr:$dst), GR32:$src), addr:$dst)]>;
+                [(store (McasmFloorRem (load addr:$dst), GR32:$src), addr:$dst)]>;
 
 // REM - Memory by Immediate (read-modify-write)
 def REM32mi : Ii32<0xF8, MRM7m, (outs), (ins i32mem:$dst, i32imm:$src),
                    "rem\t$dst, $src",
-                   [(store (srem (load addr:$dst), (i32 imm:$src)), addr:$dst)]>;
+                   [(store (McasmFloorRem (load addr:$dst), (i32 imm:$src)), addr:$dst)]>;
 
 //===----------------------------------------------------------------------===//
 // AND - Bitwise AND instruction
@@ -684,18 +684,9 @@ def SAR32mi : Ii32<0xC1, MRM7m, (outs), (ins i32mem:$dst, i32imm:$src),
 
 // NOTE: sub-word extloads (zextload/extload/sextload i1/i8/i16) are NOT matched
 // here.  They are Custom-lowered by lowerByteSemanticLoad into a 32-bit word
-// load plus masking, and the masking is itself lowered to __bit_* libcalls
+// load plus masking, which lowers to native arithmetic
 // (mcasm has no native bit instructions).  Earlier .td patterns that emitted
 // AND32ri/SHL32ri/SAR32ri for these leaked native bit instructions into output.
-
-//===----------------------------------------------------------------------===//
-// NEG_BOOL_MASK: convert boolean (0 or 1) to full-width mask (0 or 0xFFFFFFFF)
-// Used in branchless SELECT lowering. Opaque to DAGCombine.
-// Implements: result = 0 - src  (two's-complement negation of a boolean)
-//===----------------------------------------------------------------------===//
-
-def : Pat<(i32 (McasmNegBoolMask GR32:$src)),
-          (SUB32rr (MOV32ri 0), GR32:$src)>;
 
 //===----------------------------------------------------------------------===//
 // SETCC diamond pseudo (lowered by EmitInstrWithCustomInserter)

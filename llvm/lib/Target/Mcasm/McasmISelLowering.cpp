@@ -35,6 +35,8 @@
 #include "llvm/Support/KnownBits.h"
 #include "llvm/Support/ErrorHandling.h"
 
+#include <cstdlib>
+
 using namespace llvm;
 
 #define DEBUG_TYPE "mcasm-lower"
@@ -100,7 +102,7 @@ McasmTargetLowering::McasmTargetLowering(const McasmTargetMachine &TM,
   setOperationPromotedToType(ISD::LOAD, MVT::i1, MVT::i32);
   setOperationPromotedToType(ISD::STORE, MVT::i1, MVT::i32);
   // Sub-32-bit loads: Custom so lowerByteSemanticLoad handles them with a
-  // word load + AND mask (the AND is in turn lowered to a __bit_and libcall).
+  // word load plus a constant mask.
   // The old ZEXTLOAD re-legalization loop (AND(load,mask) → ZEXTLOAD → byte
   // load → AND(load,mask) → …) is broken at its source by shouldReduceLoadWidth
   // returning false, which stops DAGCombine from re-narrowing AND(load,mask)
@@ -134,35 +136,35 @@ McasmTargetLowering::McasmTargetLowering(const McasmTargetMachine &TM,
   setMinFunctionAlignment(Align(4));
   setMinStackArgumentAlignment(Align(4));
 
-  // A disjoint OR (operands share no set bits) is arithmetically an ADD, which
-  // mcasm can do natively.  We annotate such ORs with the Disjoint flag while
-  // their operands still have clean known-bits (before shift lowering rewrites
-  // them into mul/div and loses that information); LowerOperation then turns a
-  // disjoint OR into a native ADD instead of a __bit_or libcall.  This notably
-  // fixes the hi/lo recombination emitted for constant 64-bit shifts.
+  // Use known bits before legalization hides the inputs behind target nodes.
+  setTargetDAGCombine(ISD::AND);
   setTargetDAGCombine(ISD::OR);
+  setTargetDAGCombine(ISD::XOR);
+  setTargetDAGCombine(ISD::SDIV);
+  setTargetDAGCombine(ISD::SREM);
+  setTargetDAGCombine(ISD::UDIV);
+  setTargetDAGCombine(ISD::UREM);
 
   // Basic arithmetic operations - legal by default for i32
   setOperationAction(ISD::ADD, MVT::i32, Legal);
   setOperationAction(ISD::SUB, MVT::i32, Legal);
   setOperationAction(ISD::MUL, MVT::i32, Legal);
 
-  // High multiplication results - not supported, forces LLVM to use native DIV
-  setOperationAction(ISD::MULHS, MVT::i32, Expand);
-  setOperationAction(ISD::MULHU, MVT::i32, Expand);
+  // Expose the high word to the generic i64 multiply legalizer.
+  setOperationAction(ISD::MULHS, MVT::i32, Custom);
+  setOperationAction(ISD::MULHU, MVT::i32, Custom);
   setOperationAction(ISD::SMUL_LOHI, MVT::i32, Expand);
   setOperationAction(ISD::UMUL_LOHI, MVT::i32, Expand);
 
-  // Division - mcasm has native signed division and signed remainder
-  setOperationAction(ISD::SDIV, MVT::i32, Legal);
-  setOperationAction(ISD::SREM, MVT::i32, Legal);
+  // LLVM signed division truncates toward zero. Correct floor division
+  // when the operands can have opposite signs and a nonzero remainder.
+  setOperationAction(ISD::SDIV, MVT::i32, Custom);
+  setOperationAction(ISD::SREM, MVT::i32, Custom);
 
-  // Unsigned division/remainder - no native instruction.
-  // UDIVREM/SDIVREM nodes must be Expand so LLVM does not try to combine
-  // division and remainder into a single unavailable node.
-  // UDIV/UREM Expand will then lower to __udivsi3/__umodsi3 libcalls.
-  setOperationAction(ISD::UDIV, MVT::i32, Expand);
-  setOperationAction(ISD::UREM, MVT::i32, Expand);
+  // The half-dividend algorithm shares its quotient and residual when
+  // both results are used. No combined DIVREM instruction is needed.
+  setOperationAction(ISD::UDIV, MVT::i32, Custom);
+  setOperationAction(ISD::UREM, MVT::i32, Custom);
   setOperationAction(ISD::UDIVREM, MVT::i32, Expand);
   setOperationAction(ISD::SDIVREM, MVT::i32, Expand);
 
@@ -256,15 +258,13 @@ McasmTargetLowering::McasmTargetLowering(const McasmTargetMachine &TM,
   // ========================================================================
   // i64 support - mcasm is 32-bit, so i64 is split into two i32 values
   // ========================================================================
-  // CRITICAL: mcasm has NO carry flag, so ADDC/ADDE/SUBC/SUBE don't exist
-  // Mark them as Expand to force library calls
+  // There is no carry flag. Expand wide adds/subtracts with an unsigned
+  // comparison of the low words and arithmetic on the high words.
   setOperationAction(ISD::ADDC, MVT::i32, Expand);
   setOperationAction(ISD::ADDE, MVT::i32, Expand);
   setOperationAction(ISD::SUBC, MVT::i32, Expand);
   setOperationAction(ISD::SUBE, MVT::i32, Expand);
 
-  // i64 arithmetic operations - let LLVM expand to library calls
-  // Without ADDC/ADDE, LLVM will generate library calls for these
   setOperationAction(ISD::ADD, MVT::i64, Expand);
   setOperationAction(ISD::SUB, MVT::i64, Expand);
   setOperationAction(ISD::MUL, MVT::i64, Expand);
@@ -305,30 +305,23 @@ McasmTargetLowering::McasmTargetLowering(const McasmTargetMachine &TM,
   setOperationAction(ISD::SIGN_EXTEND_INREG, MVT::i8, Custom);
   setOperationAction(ISD::SIGN_EXTEND_INREG, MVT::i16, Custom);
   setOperationAction(ISD::SIGN_EXTEND_INREG, MVT::i32, Custom);
-  // No rotate instructions in mcasm
-  setOperationAction(ISD::ROTL, MVT::i32, Expand);
-  setOperationAction(ISD::ROTR, MVT::i32, Expand);
-
-  // i64 shift-parts - generated when LLVM type-splits i64 shifts into two i32
-  // operations.  We lower these to branchless arithmetic sequences.
+  // Rotates, funnel shifts and variable i64 shifts share a split scale.
+  setOperationAction(ISD::ROTL, MVT::i32, Custom);
+  setOperationAction(ISD::ROTR, MVT::i32, Custom);
+  setOperationAction(ISD::FSHL, MVT::i32, Custom);
+  setOperationAction(ISD::FSHR, MVT::i32, Custom);
   setOperationAction(ISD::SHL_PARTS, MVT::i32, Custom);
   setOperationAction(ISD::SRL_PARTS, MVT::i32, Custom);
   setOperationAction(ISD::SRA_PARTS, MVT::i32, Custom);
 
-  // CTTZ/CTLZ/CTPOP: Expand generates a de Bruijn byte-table lookup which
-  // requires i8 memory access 鈥?unsupported on Mcasm (word-addressed only).
-  // Use Custom lowering that only uses AND/OR/SRL/ADD/MUL (all Legal).
+  // Avoid byte-table lookups and software bitwise operations.
   setOperationAction(ISD::CTTZ,            MVT::i32, Custom);
   setOperationAction(ISD::CTTZ_ZERO_UNDEF, MVT::i32, Custom);
   setOperationAction(ISD::CTLZ,            MVT::i32, Custom);
   setOperationAction(ISD::CTLZ_ZERO_UNDEF, MVT::i32, Custom);
   setOperationAction(ISD::CTPOP,           MVT::i32, Custom);
 
-  // i32 bitwise ops: mcasm VM does not execute native AND/OR/XOR/SHL/SHR/SAR
-  // instructions.  Lower them all to __bit_* software libcalls (see
-  // LowerOperation).  These catch i8/i16-promoted bitops and any bitop the DAG
-  // introduces (type legalization, byte-semantic load/store masking, etc.)
-  // that the IR-level McasmLowerBitOpsPass did not see.
+  // Includes shifts and bitwise operations introduced by type legalization.
   setOperationAction(ISD::AND, MVT::i32, Custom);
   setOperationAction(ISD::OR,  MVT::i32, Custom);
   setOperationAction(ISD::XOR, MVT::i32, Custom);
@@ -1015,7 +1008,10 @@ const char *McasmTargetLowering::getTargetNodeName(unsigned Opcode) const {
   case McasmISD::Wrapper:         return "McasmISD::Wrapper";
   case McasmISD::WrapperPIC:      return "McasmISD::WrapperPIC";
   case McasmISD::FunctionWrapper: return "McasmISD::FunctionWrapper";
-  case McasmISD::NEG_BOOL_MASK:   return "McasmISD::NEG_BOOL_MASK";
+  case McasmISD::FLOOR_DIV:
+    return "McasmISD::FLOOR_DIV";
+  case McasmISD::FLOOR_REM:
+    return "McasmISD::FLOOR_REM";
   case McasmISD::SETCC_DIA:       return "McasmISD::SETCC_DIA";
   }
 }
@@ -1279,24 +1275,29 @@ SDValue McasmTargetLowering::LowerOperation(SDValue Op, SelectionDAG &DAG) const
   case ISD::SELECT:
     return lowerSELECT(Op, DAG);
   case ISD::SHL_PARTS:
-    return lowerSHLParts(Op, DAG);
   case ISD::SRL_PARTS:
-    return lowerSRLParts(Op, DAG);
   case ISD::SRA_PARTS:
-    return lowerSRAParts(Op, DAG);
+    return lowerShiftParts(Op, DAG);
+  case ISD::ROTL:
+  case ISD::ROTR:
+  case ISD::FSHL:
+  case ISD::FSHR:
+    return lowerFunnelShift(Op, DAG);
+  case ISD::MULHU:
+  case ISD::MULHS:
+    return lowerMulHigh(Op, DAG);
   case ISD::CTTZ:
   case ISD::CTTZ_ZERO_UNDEF:
-    return lowerCTTZ(Op, DAG);
   case ISD::CTLZ:
   case ISD::CTLZ_ZERO_UNDEF:
-    return lowerCTLZ(Op, DAG);
+    return lowerCountZeros(Op, DAG);
   case ISD::CTPOP:
     return lowerCTPOP(Op, DAG);
   case ISD::INTRINSIC_VOID:
     return lowerINTRINSIC_VOID(Op, DAG);
 
-  // i32 bitwise ops - native lowering for constant operands, otherwise the
-  // __bit_* software libcalls.
+  // Use arithmetic for shifts and simple masks, with runtime calls for
+  // the remaining full-width bitwise operations.
   case ISD::AND:
     if (Op.getValueType() == MVT::i32) {
       if (SDValue V = lowerI32AndOrXor(Op, DAG))
@@ -1327,54 +1328,43 @@ SDValue McasmTargetLowering::LowerOperation(SDValue Op, SelectionDAG &DAG) const
     }
     break;
   case ISD::SHL:
-    if (Op.getValueType() == MVT::i32) {
-      if (SDValue V = lowerI32Shift(Op, DAG))
-        return V;
-      return LowerI32BitLibCall(Op, DAG, "__bit_shl",
-                                {Op.getOperand(0), Op.getOperand(1)});
-    }
-    if (Op.getValueType() == MVT::i64)
-      return LowerI64LibCall(Op, DAG, RTLIB::SHL_I64);
-    break;
   case ISD::SRL:
-    if (Op.getValueType() == MVT::i32) {
-      if (SDValue V = lowerI32Shift(Op, DAG))
-        return V;
-      return LowerI32BitLibCall(Op, DAG, "__bit_shr",
-                                {Op.getOperand(0), Op.getOperand(1)});
-    }
-    if (Op.getValueType() == MVT::i64)
-      return LowerI64LibCall(Op, DAG, RTLIB::SRL_I64);
-    break;
   case ISD::SRA:
-    if (Op.getValueType() == MVT::i32) {
-      if (SDValue V = lowerI32Shift(Op, DAG))
-        return V;
-      return LowerI32BitLibCall(Op, DAG, "__bit_sar",
-                                {Op.getOperand(0), Op.getOperand(1)});
-    }
+    if (Op.getValueType() == MVT::i32)
+      return lowerI32Shift(Op, DAG);
     if (Op.getValueType() == MVT::i64)
-      return LowerI64LibCall(Op, DAG, RTLIB::SRA_I64);
+      return LowerI64LibCall(Op, DAG,
+                             Op.getOpcode() == ISD::SHL   ? RTLIB::SHL_I64
+                             : Op.getOpcode() == ISD::SRL ? RTLIB::SRL_I64
+                                                          : RTLIB::SRA_I64);
     break;
 
-  // i64 arithmetic operations - lower to libcalls
+  // Wide arithmetic fallback and word-sized division.
   case ISD::MUL:
     if (Op.getValueType() == MVT::i64)
       return LowerI64LibCall(Op, DAG, RTLIB::MUL_I64);
     break;
   case ISD::SDIV:
+    if (Op.getValueType() == MVT::i32)
+      return lowerSignedDivRem(Op, DAG);
     if (Op.getValueType() == MVT::i64)
       return LowerI64LibCall(Op, DAG, RTLIB::SDIV_I64);
     break;
   case ISD::UDIV:
+    if (Op.getValueType() == MVT::i32)
+      return lowerUnsignedDivRem(Op, DAG);
     if (Op.getValueType() == MVT::i64)
       return LowerI64LibCall(Op, DAG, RTLIB::UDIV_I64);
     break;
   case ISD::SREM:
+    if (Op.getValueType() == MVT::i32)
+      return lowerSignedDivRem(Op, DAG);
     if (Op.getValueType() == MVT::i64)
       return LowerI64LibCall(Op, DAG, RTLIB::SREM_I64);
     break;
   case ISD::UREM:
+    if (Op.getValueType() == MVT::i32)
+      return lowerUnsignedDivRem(Op, DAG);
     if (Op.getValueType() == MVT::i64)
       return LowerI64LibCall(Op, DAG, RTLIB::UREM_I64);
     break;
@@ -1812,187 +1802,85 @@ SDValue McasmTargetLowering::lowerBR_CC(SDValue Op, SelectionDAG &DAG) const {
                      Chain, LHS, RHS, DAG.getCondCode(CC), Dest);
 }
 
-// Lower SETCC to branchless arithmetic (mcasm has no SETcc instruction).
-//
-// Core primitive: SETULT(a, b) = borrow-out of (a - b)
-//   For 32-bit two's-complement arithmetic, the unsigned borrow bit is:
-//     (((~a) & b) | (~(a ^ b) & (a - b))) >> 31
-//   This is equivalent to a <u b and stays valid for cases such as
-//   0xffffffff < 1, where the sign bit of (a - b) alone would be wrong.
-//
-// Signed comparisons are reduced to unsigned via MSB flip:
-//   SETLT(a,b) = SETULT(a^0x80000000, b^0x80000000)
-//
-// Equality:
-//   SETNE(a,b) = ((d | -d) >> 31)  where d = a ^ b
-//     (d is 0 iff a==b; d | -d has bit 31 set iff d != 0)
-//   SETEQ = SETNE ^ 1
-//
-// 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
-// CTTZ 鈥?Count Trailing Zeros (branchless, no byte-table lookup)
-//
-// 鏍瑰洜锛欵xpand 鏃?LLVM 鐢熸垚 de Bruijn 搴忓垪涔樻硶 + 32瀛楄妭 i8 鏌ヨ〃銆?
-//       Mcasm 鏄瓧鑺傚鍧€涓嶆敮鎸?i8 load锛屾晠蹇呴』 Custom 瀹炵幇銆?
-//
-// 绠楁硶锛氫护 lsb = x & (-x)锛堥殧绂绘渶浣庣疆浣嶆瘮鐗癸紝鏄?鐨勫箓锛夈€?
-//       CTZ 鐨勭 k 浣?= (lsb & mask_k) != 0锛屽叾涓細
-//         mask_0 = 0xAAAAAAAA 锛堜綅缃负濂囨暟鐨勬瘮鐗癸級
-//         mask_1 = 0xCCCCCCCC
-//         mask_2 = 0xF0F0F0F0
-//         mask_3 = 0xFF00FF00
-//         mask_4 = 0xFFFF0000
-//       IsNonzero(v) 浣跨敤 (v | (-v)) >> 31 瀹炵幇锛堢函绠楁湳锛屾棤鏉′欢鍒嗘敮锛夈€?
-//
-// 姝ｇ‘鎬ц瘉鏄庯紙浠?mask_k 涓轰緥锛夛細
-//   瀵逛簬浠绘剰姣旂壒浣嶇疆 i锛?..31锛夛紝i 鐨勪簩杩涘埗绗?k 浣?= 1
-//   褰撲笖浠呭綋 2^i 鐨勫搴?mask_k 涓浣嶄负 1銆?
-//   鍥犳 (lsb & mask_k) != 0 鉄?bit_k(CTZ(x)) = 1銆?   鈻?
-// 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
-SDValue McasmTargetLowering::lowerCTTZ(SDValue Op, SelectionDAG &DAG) const {
-  SDLoc DL(Op);
-  SDValue X    = Op.getOperand(0);
-  SDValue Zero = DAG.getConstant(0,           DL, MVT::i32);
-  SDValue AllF = DAG.getConstant(0xFFFFFFFFU, DL, MVT::i32);
-  SDValue C1   = DAG.getConstant(1,           DL, MVT::i32);
-  SDValue C31  = DAG.getConstant(31,          DL, MVT::i32);
-
-  // lsb = X & (-X)  (-X = ~X + 1)
-  SDValue NotX = DAG.getNode(ISD::XOR, DL, MVT::i32, X, AllF);
-  SDValue NegX = DAG.getNode(ISD::ADD, DL, MVT::i32, NotX, C1);
-  SDValue LSB  = DAG.getNode(ISD::AND, DL, MVT::i32, X, NegX);
-
-  // IsNonzero(V): (V | (-V)) >> 31  鈫? 0 if V==0, 1 if V!=0
-  auto IsNonzero = [&](SDValue V) -> SDValue {
-    SDValue NotV = DAG.getNode(ISD::XOR, DL, MVT::i32, V, AllF);
-    SDValue NegV = DAG.getNode(ISD::ADD, DL, MVT::i32, NotV, C1);
-    SDValue OrV  = DAG.getNode(ISD::OR,  DL, MVT::i32, V, NegV);
-    return DAG.getNode(ISD::SRL, DL, MVT::i32, OrV, C31);
-  };
-
-  // BitK: bit k of CTZ = IsNonzero(LSB & mask_k) << k
-  auto BitK = [&](uint32_t mask, unsigned k) -> SDValue {
-    SDValue Masked = DAG.getNode(ISD::AND, DL, MVT::i32, LSB,
-                                  DAG.getConstant(mask, DL, MVT::i32));
-    SDValue Bit = IsNonzero(Masked);
-    if (k == 0) return Bit;
-    return DAG.getNode(ISD::SHL, DL, MVT::i32, Bit,
-                        DAG.getConstant(k, DL, MVT::i32));
-  };
-
-  SDValue Sum = DAG.getNode(ISD::ADD, DL, MVT::i32,
-                              BitK(0xAAAAAAAAu, 0), BitK(0xCCCCCCCCu, 1));
-  Sum = DAG.getNode(ISD::ADD, DL, MVT::i32, Sum, BitK(0xF0F0F0F0u, 2));
-  Sum = DAG.getNode(ISD::ADD, DL, MVT::i32, Sum, BitK(0xFF00FF00u, 3));
-  Sum = DAG.getNode(ISD::ADD, DL, MVT::i32, Sum, BitK(0xFFFF0000u, 4));
-
-  if (Op.getOpcode() == ISD::CTTZ_ZERO_UNDEF)
-    return Sum; // x=0 琛屼负鏈畾涔夛紝鏃犻渶澶勭悊
-
-  // CTTZ(0) = 32: IsZero = 1 - IsNonzero(X) (SUB is Legal; avoids __bit_xor libcall)
-  SDValue IsZero = DAG.getNode(ISD::SUB, DL, MVT::i32, C1, IsNonzero(X));
-  SDValue Extra  = DAG.getNode(ISD::SHL, DL, MVT::i32, IsZero,
-                                DAG.getConstant(5, DL, MVT::i32));
-  return DAG.getNode(ISD::ADD, DL, MVT::i32, Sum, Extra);
+// Keep floor operations distinct from LLVM's truncating SDIV/SREM. For a
+// positive power of two these compute an arithmetic shift and a low-bit mask.
+static SDValue floorPow2(SelectionDAG &DAG, const SDLoc &DL, SDValue X,
+                         unsigned Shift, bool Remainder = false) {
+  assert(Shift > 0 && Shift < 31 && "divisor must be positive");
+  // A masked logical shift often introduces two successive remainders.
+  if (Remainder && X.getOpcode() == McasmISD::FLOOR_REM) {
+    if (auto *D = dyn_cast<ConstantSDNode>(X.getOperand(1))) {
+      if (D->getAPIntValue().isPowerOf2()) {
+        if (D->getZExtValue() <= (1u << Shift))
+          return X;
+        X = X.getOperand(0);
+      }
+    }
+  }
+  if (auto *C = dyn_cast<ConstantSDNode>(X)) {
+    const APInt &V = C->getAPIntValue();
+    return DAG.getConstant(Remainder ? V.getLoBits(Shift) : V.ashr(Shift), DL,
+                           MVT::i32);
+  }
+  return DAG.getNode(Remainder ? McasmISD::FLOOR_REM : McasmISD::FLOOR_DIV, DL,
+                     MVT::i32, X, DAG.getConstant(1u << Shift, DL, MVT::i32));
 }
 
-// 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
-// CTLZ 鈥?Count Leading Zeros
-//
-// 绠楁硶锛?
-//   1. 褰掍竴鍖栵細灏?x 鐨勬渶楂樼疆浣嶆瘮鐗逛互涓嬪叏閮ㄧ疆 1
-//      x |= x>>1; x |= x>>2; x |= x>>4; x |= x>>8; x |= x>>16
-//   2. popcount(x) = 32 - CLZ(鍘熷 x)
-//   3. CLZ = 32 - popcount锛圚amming weight锛岀函绠楁湳锛屾棤鏌ヨ〃锛?
-//
-// 鐗规畩鎯呭喌锛歺=0 鈫?褰掍竴鍖栧悗浠嶄负 0 鈫?popcount=0 鈫?CLZ=32 鉁?
-// 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
-SDValue McasmTargetLowering::lowerCTLZ(SDValue Op, SelectionDAG &DAG) const {
+// A five-step binary search. Scale by 2^K only when a group was consumed.
+// For trailing zeros every such division is exact, including negative X.
+SDValue McasmTargetLowering::lowerCountZeros(SDValue Op,
+                                             SelectionDAG &DAG) const {
   SDLoc DL(Op);
-  SDValue X = Op.getOperand(0);
-
-  // Step 1: normalize 鈥?fill all bits below MSB with 1s
-  auto OrShr = [&](SDValue V, unsigned sh) -> SDValue {
-    return DAG.getNode(ISD::OR, DL, MVT::i32, V,
-                        DAG.getNode(ISD::SRL, DL, MVT::i32, V,
-                                    DAG.getConstant(sh, DL, MVT::i32)));
+  MVT VT = MVT::i32;
+  bool Leading =
+      Op.getOpcode() == ISD::CTLZ || Op.getOpcode() == ISD::CTLZ_ZERO_UNDEF;
+  auto C = [&](unsigned V) { return DAG.getConstant(V, DL, VT); };
+  auto Compare = [&](SDValue L, SDValue R, ISD::CondCode CC) {
+    return DAG.getNode(McasmISD::SETCC_DIA, DL, VT, L, R, DAG.getCondCode(CC));
   };
-  SDValue N = OrShr(X, 1);
-  N = OrShr(N, 2);
-  N = OrShr(N, 4);
-  N = OrShr(N, 8);
-  N = OrShr(N, 16);
-
-  // Step 2: Hamming weight of N (parallel prefix, only AND/SRL/ADD/SUB/MUL)
-  SDValue C1 = DAG.getConstant(1, DL, MVT::i32);
-  SDValue C2 = DAG.getConstant(2, DL, MVT::i32);
-  SDValue C4 = DAG.getConstant(4, DL, MVT::i32);
-  SDValue Mask5  = DAG.getConstant(0x55555555U, DL, MVT::i32);
-  SDValue Mask3  = DAG.getConstant(0x33333333U, DL, MVT::i32);
-  SDValue Mask0F = DAG.getConstant(0x0F0F0F0FU, DL, MVT::i32);
-
-  // N = N - ((N >> 1) & 0x55555555)
-  N = DAG.getNode(ISD::SUB, DL, MVT::i32, N,
-                   DAG.getNode(ISD::AND, DL, MVT::i32,
-                                DAG.getNode(ISD::SRL, DL, MVT::i32, N, C1),
-                                Mask5));
-  // N = (N & 0x33333333) + ((N >> 2) & 0x33333333)
-  N = DAG.getNode(ISD::ADD, DL, MVT::i32,
-                   DAG.getNode(ISD::AND, DL, MVT::i32, N, Mask3),
-                   DAG.getNode(ISD::AND, DL, MVT::i32,
-                                DAG.getNode(ISD::SRL, DL, MVT::i32, N, C2),
-                                Mask3));
-  // N = (N + (N >> 4)) & 0x0F0F0F0F
-  N = DAG.getNode(ISD::AND, DL, MVT::i32,
-                   DAG.getNode(ISD::ADD, DL, MVT::i32, N,
-                                DAG.getNode(ISD::SRL, DL, MVT::i32, N, C4)),
-                   Mask0F);
-  // N = (N * 0x01010101) >> 24
-  N = DAG.getNode(ISD::SRL, DL, MVT::i32,
-                   DAG.getNode(ISD::MUL, DL, MVT::i32, N,
-                                DAG.getConstant(0x01010101U, DL, MVT::i32)),
-                   DAG.getConstant(24, DL, MVT::i32));
-
-  // CLZ = 32 - popcount(normalized)
-  return DAG.getNode(ISD::SUB, DL, MVT::i32,
-                      DAG.getConstant(32, DL, MVT::i32), N);
+  SDValue Orig = Op.getOperand(0), X = Orig, Count = C(0);
+  for (unsigned K = 16; K; K >>= 1) {
+    SDValue Take =
+        Leading ? Compare(X, C(1u << K), ISD::SETGE)
+                : Compare(floorPow2(DAG, DL, X, K, true), C(0), ISD::SETEQ);
+    Count = DAG.getNode(ISD::ADD, DL, VT, Count,
+                        DAG.getNode(ISD::MUL, DL, VT, Take, C(K)));
+    if (K > 1) {
+      SDValue Scale = DAG.getNode(ISD::MUL, DL, VT, Take, C((1u << K) - 1));
+      X = DAG.getNode(McasmISD::FLOOR_DIV, DL, VT, X,
+                      DAG.getNode(ISD::ADD, DL, VT, Scale, C(1)));
+    }
+  }
+  if (Leading) {
+    // For positive X, Count is floor(log2(X)). Negative X took no steps.
+    SDValue Negative = Compare(Orig, C(0), ISD::SETLT);
+    Count = DAG.getNode(ISD::SUB, DL, VT, C(31), Count);
+    Count = DAG.getNode(ISD::SUB, DL, VT, Count,
+                        DAG.getNode(ISD::MUL, DL, VT, Negative, C(31)));
+  }
+  if (Op.getOpcode() == ISD::CTLZ || Op.getOpcode() == ISD::CTTZ)
+    Count =
+        DAG.getNode(ISD::ADD, DL, VT, Count, Compare(Orig, C(0), ISD::SETEQ));
+  return Count;
 }
 
-// 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
-// CTPOP 鈥?Population Count (Hamming weight)
-//
-// 缁忓吀骞惰鍓嶇紑绠楁硶锛屼粎鐢?AND/SRL/ADD/SUB/MUL锛屾棤鏌ヨ〃銆?
-// 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 SDValue McasmTargetLowering::lowerCTPOP(SDValue Op, SelectionDAG &DAG) const {
   SDLoc DL(Op);
+  MVT VT = MVT::i32;
   SDValue X = Op.getOperand(0);
-  SDValue C1 = DAG.getConstant(1, DL, MVT::i32);
-  SDValue C2 = DAG.getConstant(2, DL, MVT::i32);
-  SDValue C4 = DAG.getConstant(4, DL, MVT::i32);
-  SDValue Mask5  = DAG.getConstant(0x55555555U, DL, MVT::i32);
-  SDValue Mask3  = DAG.getConstant(0x33333333U, DL, MVT::i32);
-  SDValue Mask0F = DAG.getConstant(0x0F0F0F0FU, DL, MVT::i32);
-
-  // X = X - ((X >> 1) & 0x55555555)
-  X = DAG.getNode(ISD::SUB, DL, MVT::i32, X,
-                   DAG.getNode(ISD::AND, DL, MVT::i32,
-                                DAG.getNode(ISD::SRL, DL, MVT::i32, X, C1),
-                                Mask5));
-  // X = (X & 0x33333333) + ((X >> 2) & 0x33333333)
-  X = DAG.getNode(ISD::ADD, DL, MVT::i32,
-                   DAG.getNode(ISD::AND, DL, MVT::i32, X, Mask3),
-                   DAG.getNode(ISD::AND, DL, MVT::i32,
-                                DAG.getNode(ISD::SRL, DL, MVT::i32, X, C2),
-                                Mask3));
-  // X = (X + (X >> 4)) & 0x0F0F0F0F
-  X = DAG.getNode(ISD::AND, DL, MVT::i32,
-                   DAG.getNode(ISD::ADD, DL, MVT::i32, X,
-                                DAG.getNode(ISD::SRL, DL, MVT::i32, X, C4)),
-                   Mask0F);
-  // X = (X * 0x01010101) >> 24
-  return DAG.getNode(ISD::SRL, DL, MVT::i32,
-                      DAG.getNode(ISD::MUL, DL, MVT::i32, X,
-                                   DAG.getConstant(0x01010101U, DL, MVT::i32)),
-                      DAG.getConstant(24, DL, MVT::i32));
+  // Each bit of weight 2^k contributes 2^k - (2^(k-1) + ... + 1) = 1.
+  // For negative inputs floor division sign-extends. Replacing X with
+  // X + 2^32 in X - sum(X >> i, i=1..30) adds 4, of which the omitted
+  // unsigned shift by 31 consumes 1. The net correction is therefore 3.
+  SDValue Count = X;
+  for (unsigned I = 1; I <= 30; ++I) {
+    X = floorPow2(DAG, DL, X, 1);
+    Count = DAG.getNode(ISD::SUB, DL, VT, Count, X);
+  }
+  SDValue Sign = floorPow2(DAG, DL, X, 1);
+  return DAG.getNode(
+      ISD::SUB, DL, VT, Count,
+      DAG.getNode(ISD::MUL, DL, VT, Sign, DAG.getConstant(3, DL, VT)));
 }
 
 SDValue McasmTargetLowering::lowerSETCC(SDValue Op, SelectionDAG &DAG) const {
@@ -2045,10 +1933,7 @@ SDValue McasmTargetLowering::lowerSETCC(SDValue Op, SelectionDAG &DAG) const {
 // This holds because: (a) the condition comes from lowerSETCC which produces
 // 0/1, and (b) i1 conditions are zero-extended to i32 during type legalization.
 //
-// Formula: result = FalseVal + (-Cond) & (TrueVal - FalseVal)
-//   When Cond=1: -Cond=0xFFFFFFFF 鈫?mask=TrueVal-FalseVal 鈫?result=TrueVal
-//   When Cond=0: -Cond=0          鈫?mask=0                鈫?result=FalseVal
-//
+// result = FalseVal + Cond * (TrueVal - FalseVal), modulo 2^32.
 SDValue McasmTargetLowering::lowerSELECT(SDValue Op, SelectionDAG &DAG) const {
   SDLoc DL(Op);
   SDValue Cond = Op.getOperand(0); // 0 or 1
@@ -2069,12 +1954,9 @@ SDValue McasmTargetLowering::lowerSELECT(SDValue Op, SelectionDAG &DAG) const {
     if (Cond32.getValueType() != MVT::i32)
       Cond32 = DAG.getNode(ISD::ZERO_EXTEND, DL, MVT::i32, Cond32);
 
-    // -Cond: 0->0, 1->0xFFFFFFFF. Wrapped in NEG_BOOL_MASK (target-specific node)
-    // so DAGCombine cannot recognize AND(result, diff) as SELECT and loop back.
-    SDValue NegCond = DAG.getNode(McasmISD::NEG_BOOL_MASK, DL, MVT::i32, Cond32);
     SDValue Diff = DAG.getNode(ISD::SUB, DL, MVT::i32, TV, FV);
-    SDValue Mask = DAG.getNode(ISD::AND, DL, MVT::i32, NegCond, Diff);
-    return DAG.getNode(ISD::ADD, DL, MVT::i32, FV, Mask);
+    SDValue Delta = DAG.getNode(ISD::MUL, DL, MVT::i32, Cond32, Diff);
+    return DAG.getNode(ISD::ADD, DL, MVT::i32, FV, Delta);
   };
 
   if (Op.getSimpleValueType() == MVT::i32)
@@ -2095,197 +1977,8 @@ SDValue McasmTargetLowering::lowerSELECT(SDValue Op, SelectionDAG &DAG) const {
   return SDValue();
 }
 
-// Helper used by all three *_PARTS lowerings.
-// Computes:
-//   n31_ne0_mask  = 0xFFFFFFFF if (N31 != 0), else 0
-//   mask_lt32     = 0xFFFFFFFF if (ShAmt < 32), else 0
-//   mask_ge32     = ~mask_lt32
-// Also returns Inv31 = (32 - N31) & 31  (safe complementary shift).
-static std::tuple<SDValue, SDValue, SDValue, SDValue, SDValue>
-computeShiftMasks(SDValue ShAmt, SDLoc DL, SelectionDAG &DAG) {
-  MVT VT = MVT::i32;
-  SDValue C0   = DAG.getConstant(0U,          DL, VT);
-  SDValue C31  = DAG.getConstant(31U,         DL, VT);
-  SDValue C32  = DAG.getConstant(32U,         DL, VT);
-  SDValue AllF = DAG.getConstant(0xFFFFFFFFU, DL, VT);
-
-  // N31 = ShAmt & 31
-  SDValue N31 = DAG.getNode(ISD::AND, DL, VT, ShAmt, C31);
-
-  // Inv31 = (32 - N31) & 31  (clamp to avoid shift-by-32)
-  SDValue Inv31 = DAG.getNode(ISD::AND, DL, VT,
-                    DAG.getNode(ISD::SUB, DL, VT, C32, N31), C31);
-
-  // n31_ne0_mask: (N31 | -N31) >> 31 gives 0-or-1; then 0 - bit gives mask
-  SDValue NegN31      = DAG.getNode(ISD::SUB, DL, VT, C0, N31);
-  SDValue Bit_n31_ne0 = DAG.getNode(ISD::SRL, DL, VT,
-                          DAG.getNode(ISD::OR, DL, VT, N31, NegN31), C31);
-  // NEG_BOOL_MASK is opaque to DAGCombine, preventing AND(mask, x) from being
-  // re-recognized as SELECT (which would cause an infinite re-legalization loop).
-  SDValue N31NeZeroMask = DAG.getNode(McasmISD::NEG_BOOL_MASK, DL, VT, Bit_n31_ne0);
-
-  // mask_lt32: ((ShAmt - 32) >> 31) & 1 = 1 if ShAmt < 32, then 0 - bit
-  SDValue ShAmt_m32 = DAG.getNode(ISD::SUB, DL, VT, ShAmt, C32);
-  SDValue Bit_lt32  = DAG.getNode(ISD::SRL, DL, VT, ShAmt_m32, C31);
-  SDValue Mask_lt32 = DAG.getNode(McasmISD::NEG_BOOL_MASK, DL, VT, Bit_lt32);
-  SDValue Mask_ge32 = DAG.getNode(ISD::XOR, DL, VT, Mask_lt32, AllF);
-
-  return {N31, Inv31, N31NeZeroMask, Mask_lt32, Mask_ge32};
-}
-
-// Lower SHL_PARTS to branchless arithmetic.
-//
-// Input:  Lo = low i32, Hi = high i32, ShAmt = shift amount [0..63]
-// Output: (Lo_out, Hi_out) such that (Hi_out:Lo_out) = (Hi:Lo) << ShAmt
-//
-// Small case (ShAmt < 32), N31 = ShAmt & 31:
-//   Lo_out = Lo << N31
-//   Hi_out = (Hi << N31) | ((Lo >> Inv31) & n31_ne0_mask)
-//
-// Large case (ShAmt >= 32), N31 = ShAmt - 32:
-//   Lo_out = 0
-//   Hi_out = Lo << N31
-//
-SDValue McasmTargetLowering::lowerSHLParts(SDValue Op, SelectionDAG &DAG) const {
-  SDLoc DL(Op);
-  SDValue Lo    = Op.getOperand(0);
-  SDValue Hi    = Op.getOperand(1);
-  SDValue ShAmt = Op.getOperand(2);
-  MVT VT = MVT::i32;
-
-  auto [N31, Inv31, N31NeZeroMask, Mask_lt32, Mask_ge32] =
-      computeShiftMasks(ShAmt, DL, DAG);
-
-  // Small case
-  SDValue Lo_Sh    = DAG.getNode(ISD::SHL, DL, VT, Lo, N31);   // lo << N31
-  SDValue Hi_Sh    = DAG.getNode(ISD::SHL, DL, VT, Hi, N31);   // hi << N31
-  SDValue Lo_SHR   = DAG.getNode(ISD::SRL, DL, VT, Lo, Inv31); // lo >> Inv31
-  SDValue Cross    = DAG.getNode(ISD::AND, DL, VT, Lo_SHR, N31NeZeroMask);
-  SDValue Hi_small = DAG.getNode(ISD::OR,  DL, VT, Hi_Sh, Cross);
-
-  // Lo_out = Lo_Sh & Mask_lt32  (zeroed when ShAmt >= 32)
-  SDValue Lo_out = DAG.getNode(ISD::AND, DL, VT, Lo_Sh, Mask_lt32);
-
-  // Hi_out = (Hi_small & Mask_lt32) | (Lo_Sh & Mask_ge32)
-  // Large-case hi is Lo << N31 = Lo_Sh (same formula, N31 = ShAmt-32 there)
-  SDValue Hi_out = DAG.getNode(ISD::OR, DL, VT,
-                    DAG.getNode(ISD::AND, DL, VT, Hi_small, Mask_lt32),
-                    DAG.getNode(ISD::AND, DL, VT, Lo_Sh,    Mask_ge32));
-
-  return DAG.getMergeValues({Lo_out, Hi_out}, DL);
-}
-
-// Lower SRL_PARTS to branchless arithmetic.
-//
-// Small case (ShAmt < 32), N31 = ShAmt & 31:
-//   Hi_out = Hi >> N31                                          (logical)
-//   Lo_out = (Lo >> N31) | ((Hi << Inv31) & n31_ne0_mask)
-//
-// Large case (ShAmt >= 32), N31 = ShAmt - 32:
-//   Hi_out = 0
-//   Lo_out = Hi >> N31                                          (logical)
-//
-SDValue McasmTargetLowering::lowerSRLParts(SDValue Op, SelectionDAG &DAG) const {
-  SDLoc DL(Op);
-  SDValue Lo    = Op.getOperand(0);
-  SDValue Hi    = Op.getOperand(1);
-  SDValue ShAmt = Op.getOperand(2);
-  MVT VT = MVT::i32;
-
-  auto [N31, Inv31, N31NeZeroMask, Mask_lt32, Mask_ge32] =
-      computeShiftMasks(ShAmt, DL, DAG);
-
-  // Small case
-  SDValue Hi_SHR   = DAG.getNode(ISD::SRL, DL, VT, Hi, N31);   // hi >> N31 (logical)
-  SDValue Lo_SHR   = DAG.getNode(ISD::SRL, DL, VT, Lo, N31);   // lo >> N31
-  SDValue Hi_SHL   = DAG.getNode(ISD::SHL, DL, VT, Hi, Inv31); // hi << Inv31
-  SDValue Cross    = DAG.getNode(ISD::AND, DL, VT, Hi_SHL, N31NeZeroMask);
-  SDValue Lo_small = DAG.getNode(ISD::OR,  DL, VT, Lo_SHR, Cross);
-
-  // Lo_out = (Lo_small & Mask_lt32) | (Hi_SHR & Mask_ge32)
-  // Large-case lo is Hi >> N31 = Hi_SHR (same formula, N31 = ShAmt-32 there)
-  SDValue Lo_out = DAG.getNode(ISD::OR, DL, VT,
-                    DAG.getNode(ISD::AND, DL, VT, Lo_small, Mask_lt32),
-                    DAG.getNode(ISD::AND, DL, VT, Hi_SHR,   Mask_ge32));
-
-  // Hi_out = Hi_SHR & Mask_lt32  (zeroed when ShAmt >= 32)
-  SDValue Hi_out = DAG.getNode(ISD::AND, DL, VT, Hi_SHR, Mask_lt32);
-
-  return DAG.getMergeValues({Lo_out, Hi_out}, DL);
-}
-
-// Lower SRA_PARTS to branchless arithmetic.
-//
-// Small case (ShAmt < 32), N31 = ShAmt & 31:
-//   Hi_out = Hi >>> N31                                         (arithmetic)
-//   Lo_out = (Lo >> N31) | ((Hi << Inv31) & n31_ne0_mask)
-//
-// Large case (ShAmt >= 32), N31 = ShAmt - 32:
-//   Hi_out = Hi >>> 31                    (sign extension)
-//   Lo_out = Hi >>> N31                   (arithmetic)
-//
-SDValue McasmTargetLowering::lowerSRAParts(SDValue Op, SelectionDAG &DAG) const {
-  SDLoc DL(Op);
-  SDValue Lo    = Op.getOperand(0);
-  SDValue Hi    = Op.getOperand(1);
-  SDValue ShAmt = Op.getOperand(2);
-  MVT VT = MVT::i32;
-
-  SDValue C31 = DAG.getConstant(31U, DL, VT);
-
-  auto [N31, Inv31, N31NeZeroMask, Mask_lt32, Mask_ge32] =
-      computeShiftMasks(ShAmt, DL, DAG);
-
-  // Small case
-  SDValue Hi_SRA   = DAG.getNode(ISD::SRA, DL, VT, Hi, N31);   // hi >>> N31 (arith)
-  SDValue Lo_SHR   = DAG.getNode(ISD::SRL, DL, VT, Lo, N31);   // lo >> N31 (logical)
-  SDValue Hi_SHL   = DAG.getNode(ISD::SHL, DL, VT, Hi, Inv31); // hi << Inv31
-  SDValue Cross    = DAG.getNode(ISD::AND, DL, VT, Hi_SHL, N31NeZeroMask);
-  SDValue Lo_small = DAG.getNode(ISD::OR,  DL, VT, Lo_SHR, Cross);
-
-  // Large-case hi = sign extension of Hi (all bits = sign bit of Hi)
-  SDValue Hi_sign = DAG.getNode(ISD::SRA, DL, VT, Hi, C31); // hi >>> 31
-
-  // Lo_out = (Lo_small & Mask_lt32) | (Hi_SRA & Mask_ge32)
-  // Large-case lo is Hi >>> N31 = Hi_SRA (N31 = ShAmt-32 for large case)
-  SDValue Lo_out = DAG.getNode(ISD::OR, DL, VT,
-                    DAG.getNode(ISD::AND, DL, VT, Lo_small, Mask_lt32),
-                    DAG.getNode(ISD::AND, DL, VT, Hi_SRA,   Mask_ge32));
-
-  // Hi_out = (Hi_SRA & Mask_lt32) | (Hi_sign & Mask_ge32)
-  SDValue Hi_out = DAG.getNode(ISD::OR, DL, VT,
-                    DAG.getNode(ISD::AND, DL, VT, Hi_SRA,  Mask_lt32),
-                    DAG.getNode(ISD::AND, DL, VT, Hi_sign, Mask_ge32));
-
-  return DAG.getMergeValues({Lo_out, Hi_out}, DL);
-}
-
-//===----------------------------------------------------------------------===//
-// Native i32 bit-op lowering for constant operands (no __bit_* libcall).
-//
-// mcasm has no native bitwise instructions, so bit-ops are normally lowered to
-// __bit_* software routines (a full __bit_and is ~300 instructions plus a call
-// frame).  When one operand is a compile-time constant we can instead express
-// the operation with native mul/div/add/sub, which is dramatically cheaper.
-//
-// The identities used here are bit-exact with the __bit_* runtime routines
-// (see llvm/lib/Target/Mcasm/runtime/bits.mch):
-//
-//   shl(X,n) = X * 2^n                                      (native mul)
-//
-// For right shifts, with s = (X < 0 ? 1 : 0) the sign bit and D = 2^n:
-//   Xpos = X - s*2^31        // X with its sign bit cleared -> non-negative
-//   base = sdiv(Xpos, D)     // Xpos >= 0, so truncation == floor
-//   srl(X,n) = base + s*2^(31-n)     // logical  (matches __bit_shr / __udivsi3)
-//   sra(X,n) = base - s*2^(31-n)     // arithmetic (matches __bit_sar)
-//
-// The mul-by-pow2 nodes stay native because DAGCombiner's "mul (1<<c) -> shl"
-// fold is disabled for the mcasm target (see DAGCombiner::visitMUL); likewise
-// the "sdiv pow2 -> shift" fold is disabled, so these divisions stay as a
-// native DIV32ri.
-//===----------------------------------------------------------------------===//
-
-// Emit (X << N) as a native multiply by 2^N.  N is expected in [0,31].
+// Multiplication by a power of two stays native on Mcasm (see
+// DAGCombiner::visitMUL). Truncate the product to the low word.
 static SDValue buildNativeShl(SelectionDAG &DAG, const SDLoc &DL, SDValue X,
                               unsigned N) {
   if (N == 0)
@@ -2296,50 +1989,137 @@ static SDValue buildNativeShl(SelectionDAG &DAG, const SDLoc &DL, SDValue X,
                      DAG.getConstant(uint64_t(1) << N, DL, MVT::i32));
 }
 
-// Emit a right shift of X by constant N in [0,31] using native mul/div/add/sub.
-// Arith selects arithmetic (sra) vs logical (srl); AssumeNonNeg skips the sign
-// computation when X is known to be >= 0.
+// Remove sign extension with a single remainder. For N == 1 the modulus
+// 2^31 is not representable, so subtract the sign mask times 2^31.
 static SDValue buildNativeSrlSra(SelectionDAG &DAG, const SDLoc &DL, SDValue X,
-                                 unsigned N, bool Arith, bool AssumeNonNeg,
-                                 EVT CCVT) {
+                                 unsigned N, bool Arith) {
+  assert(N > 0 && N <= 31);
   MVT VT = MVT::i32;
-  if (N == 0)
-    return X;
-  if (N >= 32)
-    N = 31; // Callers filter out-of-range shifts; clamp defensively.
+  SDValue Q = floorPow2(DAG, DL, X, std::min(N, 30u));
+  if (N == 31) {
+    SDValue Sign = floorPow2(DAG, DL, Q, 1);
+    return Arith ? Sign
+                 : DAG.getNode(ISD::SUB, DL, VT, DAG.getConstant(0, DL, VT),
+                               Sign);
+  }
+  if (Arith || DAG.SignBitIsZero(X))
+    return Q;
+  if (N >= 2)
+    return floorPow2(DAG, DL, Q, 32 - N, true);
+  SDValue Sign = floorPow2(DAG, DL, Q, 30);
+  return DAG.getNode(ISD::SUB, DL, VT, Q,
+                     buildNativeShl(DAG, DL, Sign, 32 - N));
+}
 
-  SDValue D = DAG.getConstant(uint64_t(1) << N, DL, VT); // 2^N
+SDValue McasmTargetLowering::lowerSignedDivRem(SDValue Op,
+                                               SelectionDAG &DAG) const {
+  SDLoc DL(Op);
+  MVT VT = MVT::i32;
+  SDValue X = Op.getOperand(0), Y = Op.getOperand(1);
+  bool Rem = Op.getOpcode() == ISD::SREM;
+  if (Op->getFlags().hasExact() ||
+      (DAG.SignBitIsZero(X) && DAG.SignBitIsZero(Y)))
+    return DAG.getNode(Rem ? McasmISD::FLOOR_REM : McasmISD::FLOOR_DIV, DL, VT,
+                       X, Y);
 
-  // For a known non-negative value the truncating native divide already equals
-  // both the logical and the arithmetic shift.
-  if (AssumeNonNeg || DAG.SignBitIsZero(X))
-    return DAG.getNode(ISD::SDIV, DL, VT, X, D);
-
-  // s = (X < 0) ? 1 : 0
+  // For a constant divisor, bias negative dividends by |Y| - 1. The
+  // adjustment cannot overflow. INT_MIN has no positive i32 magnitude.
   SDValue Zero = DAG.getConstant(0, DL, VT);
-  SDValue S = DAG.getSetCC(DL, CCVT, X, Zero, ISD::SETLT);
-  if (CCVT != VT)
-    S = DAG.getZExtOrTrunc(S, DL, VT);
+  if (auto *C = dyn_cast<ConstantSDNode>(Y)) {
+    int64_t D = C->getSExtValue();
+    if (D && D != INT32_MIN) {
+      SDValue AbsD = DAG.getConstant(std::abs(D), DL, VT);
+      SDValue Sign = buildNativeSrlSra(DAG, DL, X, 31, true);
+      SDValue Bias = DAG.getNode(ISD::MUL, DL, VT, Sign,
+                                 DAG.getConstant(std::abs(D) - 1, DL, VT));
+      SDValue Q = DAG.getNode(McasmISD::FLOOR_DIV, DL, VT,
+                              DAG.getNode(ISD::SUB, DL, VT, X, Bias), AbsD);
+      if (Rem)
+        return DAG.getNode(ISD::SUB, DL, VT, X,
+                           DAG.getNode(ISD::MUL, DL, VT, Q, AbsD));
+      return D < 0 ? DAG.getNode(ISD::SUB, DL, VT, Zero, Q) : Q;
+    }
+  }
 
-  // Xpos = X - s*2^31   (clears the sign bit; result is non-negative)
-  SDValue SignWeight = DAG.getConstant(0x80000000U, DL, VT); // 2^31
-  SDValue Xpos = DAG.getNode(ISD::SUB, DL, VT, X,
-                             DAG.getNode(ISD::MUL, DL, VT, S, SignWeight));
-  SDValue Base = DAG.getNode(ISD::SDIV, DL, VT, Xpos, D);
+  // Floor remainder R has Y's sign and |R| < |Y|. Thus floor(-R / Y)
+  // is -1 exactly when R is nonzero. Multiplying by the quotient's sign
+  // mask gives the 0/1 correction, shared by signed division and remainder.
+  SDValue Q = DAG.getNode(McasmISD::FLOOR_DIV, DL, VT, X, Y);
+  SDValue R = DAG.getNode(McasmISD::FLOOR_REM, DL, VT, X, Y);
+  SDValue NonzeroMask = DAG.getNode(McasmISD::FLOOR_DIV, DL, VT,
+                                    DAG.getNode(ISD::SUB, DL, VT, Zero, R), Y);
+  SDValue Fix = DAG.getNode(ISD::MUL, DL, VT, NonzeroMask,
+                            buildNativeSrlSra(DAG, DL, Q, 31, true));
+  if (Rem)
+    return DAG.getNode(ISD::SUB, DL, VT, R,
+                       DAG.getNode(ISD::MUL, DL, VT, Fix, Y));
+  return DAG.getNode(ISD::ADD, DL, VT, Q, Fix);
+}
 
-  // term = s * 2^(31-N)
-  SDValue K = DAG.getConstant(uint64_t(1) << (31 - N), DL, VT);
-  SDValue Term = DAG.getNode(ISD::MUL, DL, VT, S, K);
-  return DAG.getNode(Arith ? ISD::SUB : ISD::ADD, DL, VT, Base, Term);
+// Let Q = 2 * floor((X >> 1) / Y). Then Q is the exact unsigned
+// quotient or one less, so a single unsigned comparison finishes both
+// division and remainder. For Y >= 2^31, Q must be zero. Zero the numerator
+// in that case to keep the native division exact even with a negative Y.
+SDValue McasmTargetLowering::lowerUnsignedDivRem(SDValue Op,
+                                                 SelectionDAG &DAG) const {
+  SDLoc DL(Op);
+  MVT VT = MVT::i32;
+  SDValue X = Op.getOperand(0), Y = Op.getOperand(1);
+  bool Rem = Op.getOpcode() == ISD::UREM;
+  if (DAG.SignBitIsZero(X) && DAG.SignBitIsZero(Y))
+    return DAG.getNode(Rem ? McasmISD::FLOOR_REM : McasmISD::FLOOR_DIV, DL, VT,
+                       X, Y);
+  SDValue Half = buildNativeSrlSra(DAG, DL, X, 1, false);
+  if (!DAG.SignBitIsZero(Y)) {
+    SDValue Mask = buildNativeSrlSra(DAG, DL, Y, 31, true);
+    SDValue Small =
+        DAG.getNode(ISD::ADD, DL, VT, Mask, DAG.getConstant(1, DL, VT));
+    Half = DAG.getNode(ISD::MUL, DL, VT, Half, Small);
+  }
+  SDValue Q = buildNativeShl(
+      DAG, DL, DAG.getNode(McasmISD::FLOOR_DIV, DL, VT, Half, Y), 1);
+  SDValue R =
+      DAG.getNode(ISD::SUB, DL, VT, X, DAG.getNode(ISD::MUL, DL, VT, Q, Y));
+  SDValue Fix = DAG.getSetCC(DL, VT, R, Y, ISD::SETUGE);
+  if (Rem)
+    return DAG.getNode(ISD::SUB, DL, VT, R,
+                       DAG.getNode(ISD::MUL, DL, VT, Fix, Y));
+  return DAG.getNode(ISD::ADD, DL, VT, Q, Fix);
+}
+
+// Split A and B at base 2^16. Propagate the carry after EACH cross
+// product so no 33-bit temporary is needed. Low digits are unsigned even
+// for MULHS. Signed cross products plus a low digit fit in signed i32,
+// and unsigned cross products plus a low digit fit in unsigned i32.
+SDValue McasmTargetLowering::lowerMulHigh(SDValue Op, SelectionDAG &DAG) const {
+  SDLoc DL(Op);
+  MVT VT = MVT::i32;
+  bool Signed = Op.getOpcode() == ISD::MULHS;
+  SDValue A = Op.getOperand(0), B = Op.getOperand(1);
+  auto Low = [&](SDValue X) { return floorPow2(DAG, DL, X, 16, true); };
+  auto High = [&](SDValue X) {
+    return buildNativeSrlSra(DAG, DL, X, 16, Signed);
+  };
+  auto Mul = [&](SDValue X, SDValue Y) {
+    return DAG.getNode(ISD::MUL, DL, VT, X, Y);
+  };
+  auto Add = [&](SDValue X, SDValue Y) {
+    return DAG.getNode(ISD::ADD, DL, VT, X, Y);
+  };
+
+  SDValue AL = Low(A), BL = Low(B), AH = High(A), BH = High(B);
+  SDValue Carry = buildNativeSrlSra(DAG, DL, Mul(AL, BL), 16, false);
+  SDValue T = Add(Mul(AH, BL), Carry);
+  SDValue U = Add(Mul(AL, BH), Low(T));
+  return Add(Mul(AH, BH), Add(High(T), High(U)));
 }
 
 // Decompose (X & C) for a constant C into contiguous runs of set bits.  Each
 // run [lo,hi] of width w contributes  ((X >> lo) mod 2^w) << lo , and the runs
 // are disjoint so their contributions are summed.  Returns SDValue() when C has
-// more than four runs, so the caller can fall back to the __bit_and libcall
-// (the profitability threshold from the task).
+// more than four runs, so the caller can fall back to a runtime helper.
 static SDValue buildNativeAndConst(SelectionDAG &DAG, const SDLoc &DL,
-                                   SDValue X, uint32_t C, EVT CCVT) {
+                                   SDValue X, uint32_t C) {
   MVT VT = MVT::i32;
   if (C == 0)
     return DAG.getConstant(0, DL, VT);
@@ -2367,41 +2147,153 @@ static SDValue buildNativeAndConst(SelectionDAG &DAG, const SDLoc &DL,
   for (const Seg &Sg : Segs) {
     unsigned Lo = Sg.Lo, Hi = Sg.Hi, W = Hi - Lo + 1;
 
-    // t = X >> Lo   (logical).  For Lo >= 1 the result is guaranteed >= 0.
-    SDValue T = (Lo == 0)
-                    ? X
-                    : buildNativeSrlSra(DAG, DL, X, Lo, /*Arith=*/false,
-                                        /*AssumeNonNeg=*/false, CCVT);
-
-    // m = t mod 2^W = t - ((t >> W) << W).  When Hi == 31 there are no bits
-    // above the run, so t already fits in W bits and m == t.
-    SDValue M;
-    if (Hi == 31) {
-      M = T;
-    } else {
-      SDValue TShr = buildNativeSrlSra(DAG, DL, T, W, /*Arith=*/false,
-                                       /*AssumeNonNeg=*/Lo >= 1, CCVT);
-      SDValue Hipart = buildNativeShl(DAG, DL, TShr, W);
-      M = DAG.getNode(ISD::SUB, DL, VT, T, Hipart);
+    // A following remainder or left shift discards any sign extension.
+    SDValue T = Lo ? buildNativeSrlSra(DAG, DL, X, Lo, true) : X;
+    if (W == 31 && Lo == 0) {
+      SDValue Sign = buildNativeSrlSra(DAG, DL, X, 31, true);
+      T = DAG.getNode(ISD::SUB, DL, VT, X, buildNativeShl(DAG, DL, Sign, 31));
+    } else if (Hi < 31) {
+      T = floorPow2(DAG, DL, T, W, true);
     }
-
-    SDValue Contrib = (Lo == 0) ? M : buildNativeShl(DAG, DL, M, Lo);
+    SDValue Contrib = buildNativeShl(DAG, DL, T, Lo);
     Acc = Acc ? DAG.getNode(ISD::ADD, DL, VT, Acc, Contrib) : Contrib;
   }
   return Acc;
 }
 
-// Native lowering for i32 SHL/SRL/SRA with a constant shift amount.  Returns
-// SDValue() for variable amounts so the caller falls back to a __bit_* libcall.
+namespace {
+// Factor 2^(N mod 32) into Base = 2^(N & 30) and Unit = 1 + (N & 1).
+// Both divisors stay positive even for N == 31. Building the scale once
+// allows all the words of a shift, including the carry, to share it.
+class ShiftScale {
+  SelectionDAG &DAG;
+  SDLoc DL;
+  SDValue Base, Unit;
+
+  SDValue c(uint32_t V) const { return DAG.getConstant(V, DL, MVT::i32); }
+  SDValue add(SDValue X, SDValue Y) const {
+    return DAG.getNode(ISD::ADD, DL, MVT::i32, X, Y);
+  }
+  SDValue sub(SDValue X, SDValue Y) const {
+    return DAG.getNode(ISD::SUB, DL, MVT::i32, X, Y);
+  }
+  SDValue mul(SDValue X, SDValue Y) const {
+    return DAG.getNode(ISD::MUL, DL, MVT::i32, X, Y);
+  }
+  SDValue div(SDValue X, SDValue Y) const {
+    if (auto *K = dyn_cast<ConstantSDNode>(Y)) {
+      if (K->isOne())
+        return X;
+      if (K->getAPIntValue().isPowerOf2() && !K->getAPIntValue().isNegative())
+        return floorPow2(DAG, DL, X, K->getAPIntValue().logBase2());
+    }
+    return DAG.getNode(McasmISD::FLOOR_DIV, DL, MVT::i32, X, Y);
+  }
+
+public:
+  ShiftScale(SelectionDAG &DAG, const SDLoc &DL, SDValue N) : DAG(DAG), DL(DL) {
+    KnownBits Known = DAG.computeKnownBits(N);
+    auto bit = [&](unsigned I) {
+      if (Known.Zero[I] || Known.One[I])
+        return c(Known.One[I]);
+      SDValue X = I ? floorPow2(DAG, DL, N, I) : N;
+      return floorPow2(DAG, DL, X, 1, true);
+    };
+    Unit = add(c(1), bit(0));
+    Base = c(1);
+    for (unsigned I = 1; I != 5; ++I) {
+      // Each set bit contributes a factor of 4, 16, 256 or 65536.
+      SDValue Factor = add(c(1), mul(bit(I), c((1u << (1u << I)) - 1)));
+      Base = mul(Base, Factor);
+    }
+  }
+
+  SDValue shl(SDValue X) const { return mul(X, mul(Base, Unit)); }
+  SDValue ashr(SDValue X) const { return div(div(X, Base), Unit); }
+
+  // X:Y shifted right by N. Add (X - sign(Y)) * 2^(32-N) to
+  // the arithmetic shift of Y. This also works at N == 0 since
+  // -2 * INT_MIN wraps to zero. X == 0 gives a logical right shift.
+  SDValue right(SDValue Y, SDValue X = {}) const {
+    SDValue Q = ashr(Y);
+    if (!X && DAG.SignBitIsZero(Y))
+      return Q;
+    SDValue Sign = buildNativeSrlSra(DAG, DL, Y, 31, true);
+    SDValue Weight = mul(ashr(c(0x80000000u)), c(-2));
+    return add(Q, mul(sub(X ? X : c(0), Sign), Weight));
+  }
+
+  // High word of (X:Y) << N. First drop bit 0 of Y so the remaining
+  // unsigned dividend fits in a positive scoreboard value. The remaining
+  // divisor is 2^(31-N) = (2^30 / Base) * (3 - Unit).
+  SDValue left(SDValue X, SDValue Y) const {
+    SDValue Half = buildNativeSrlSra(DAG, DL, Y, 1, false);
+    SDValue Cross = div(div(Half, div(c(1u << 30), Base)), sub(c(3), Unit));
+    return add(shl(X), Cross);
+  }
+};
+} // namespace
+
+SDValue McasmTargetLowering::lowerShiftParts(SDValue Op,
+                                             SelectionDAG &DAG) const {
+  SDLoc DL(Op);
+  SDValue Lo = Op.getOperand(0), Hi = Op.getOperand(1), N = Op.getOperand(2);
+  ShiftScale Scale(DAG, DL, N);
+  // For defined i64 shifts, N / 32 is either zero or one.
+  SDValue Large = floorPow2(DAG, DL, N, 5);
+  SDValue Zero = DAG.getConstant(0, DL, MVT::i32);
+  auto choose = [&](SDValue SmallCase, SDValue LargeCase) {
+    SDValue Delta = DAG.getNode(ISD::SUB, DL, MVT::i32, LargeCase, SmallCase);
+    return DAG.getNode(ISD::ADD, DL, MVT::i32, SmallCase,
+                       DAG.getNode(ISD::MUL, DL, MVT::i32, Delta, Large));
+  };
+  if (Op.getOpcode() == ISD::SHL_PARTS) {
+    SDValue Low = Scale.shl(Lo);
+    return DAG.getMergeValues(
+        {choose(Low, Zero), choose(Scale.left(Hi, Lo), Low)}, DL);
+  }
+  bool Signed = Op.getOpcode() == ISD::SRA_PARTS;
+  SDValue High = Signed ? Scale.ashr(Hi) : Scale.right(Hi);
+  SDValue Fill = Signed ? buildNativeSrlSra(DAG, DL, Hi, 31, true) : Zero;
+  return DAG.getMergeValues(
+      {choose(Scale.right(Lo, Hi), High), choose(High, Fill)}, DL);
+}
+
+SDValue McasmTargetLowering::lowerFunnelShift(SDValue Op,
+                                              SelectionDAG &DAG) const {
+  SDLoc DL(Op);
+  bool Left = Op.getOpcode() == ISD::FSHL || Op.getOpcode() == ISD::ROTL;
+  SDValue Hi = Op.getOperand(0);
+  SDValue Lo = Op.getNumOperands() == 3 ? Op.getOperand(1) : Hi;
+  SDValue Amt = Op.getOperand(Op.getNumOperands() - 1);
+  if (auto *C = dyn_cast<ConstantSDNode>(Amt)) {
+    unsigned N = C->getZExtValue() % 32;
+    if (!N)
+      return Left ? Hi : Lo;
+    unsigned L = Left ? N : 32 - N;
+    return DAG.getNode(ISD::ADD, DL, MVT::i32, buildNativeShl(DAG, DL, Hi, L),
+                       buildNativeSrlSra(DAG, DL, Lo, 32 - L, false));
+  }
+  ShiftScale Scale(DAG, DL, Amt);
+  return Left ? Scale.left(Hi, Lo) : Scale.right(Lo, Hi);
+}
+
 SDValue McasmTargetLowering::lowerI32Shift(SDValue Op, SelectionDAG &DAG) const {
   SDValue X = Op.getOperand(0);
   auto *AmtC = dyn_cast<ConstantSDNode>(Op.getOperand(1));
-  if (!AmtC)
-    return SDValue();
+  if (!AmtC) {
+    ShiftScale Scale(DAG, SDLoc(Op), Op.getOperand(1));
+    if (Op.getOpcode() == ISD::SHL)
+      return Scale.shl(X);
+    return Op.getOpcode() == ISD::SRA ? Scale.ashr(X) : Scale.right(X);
+  }
 
   SDLoc DL(Op);
   unsigned Opc = Op.getOpcode();
   uint64_t N = AmtC->getZExtValue();
+
+  if (N == 0)
+    return X;
 
   // Constant shifts of 32 or more are UB in IR; match the __bit_* routines:
   // shl/srl -> 0, sra -> sign splat (shift by 31).
@@ -2412,16 +2304,12 @@ SDValue McasmTargetLowering::lowerI32Shift(SDValue Op, SelectionDAG &DAG) const 
       return DAG.getConstant(0, DL, MVT::i32);
   }
 
-  EVT CCVT = getSetCCResultType(DAG.getDataLayout(), *DAG.getContext(), MVT::i32);
   switch (Opc) {
   case ISD::SHL:
     return buildNativeShl(DAG, DL, X, (unsigned)N);
   case ISD::SRL:
-    return buildNativeSrlSra(DAG, DL, X, (unsigned)N, /*Arith=*/false,
-                             /*AssumeNonNeg=*/false, CCVT);
   case ISD::SRA:
-    return buildNativeSrlSra(DAG, DL, X, (unsigned)N, /*Arith=*/true,
-                             /*AssumeNonNeg=*/false, CCVT);
+    return buildNativeSrlSra(DAG, DL, X, (unsigned)N, Opc == ISD::SRA);
   default:
     return SDValue();
   }
@@ -2438,12 +2326,9 @@ SDValue McasmTargetLowering::lowerI32AndOrXor(SDValue Op,
   MVT VT = MVT::i32;
   unsigned Opc = Op.getOpcode();
 
-  // A disjoint OR is a native ADD.  This catches variable-variable disjoint
-  // ORs that reach lowering (e.g. hi/lo recombination) whose operands still
-  // expose enough known-bits here (a shifted-left value keeps its known
-  // trailing zeros through the mul-by-pow2 lowering).
-  if (Opc == ISD::OR &&
-      DAG.haveNoCommonBitsSet(Op.getOperand(0), Op.getOperand(1)))
+  if ((Opc == ISD::OR && Op->getFlags().hasDisjoint()) ||
+      ((Opc == ISD::OR || Opc == ISD::XOR) &&
+       DAG.haveNoCommonBitsSet(Op.getOperand(0), Op.getOperand(1))))
     return DAG.getNode(ISD::ADD, DL, VT, Op.getOperand(0), Op.getOperand(1));
 
   SDValue LHS = Op.getOperand(0);
@@ -2458,6 +2343,10 @@ SDValue McasmTargetLowering::lowerI32AndOrXor(SDValue Op,
 
   uint32_t CV = (uint32_t)C->getZExtValue();
 
+  // Toggling the sign bit is addition modulo 2^32.
+  if (Opc == ISD::XOR && CV == 0x80000000u)
+    return DAG.getNode(ISD::ADD, DL, VT, LHS, RHS);
+
   // ~X : XOR with all-ones -> -1 - X (matches __bit_not, two instructions).
   if (Opc == ISD::XOR && CV == 0xFFFFFFFFu)
     return DAG.getNode(ISD::SUB, DL, VT, DAG.getConstant(-1, DL, VT), LHS);
@@ -2470,8 +2359,7 @@ SDValue McasmTargetLowering::lowerI32AndOrXor(SDValue Op,
   KnownBits KnownX = DAG.computeKnownBits(LHS);
   uint32_t Ceff = CV & ~(uint32_t)KnownX.Zero.getZExtValue();
 
-  EVT CCVT = getSetCCResultType(DAG.getDataLayout(), *DAG.getContext(), VT);
-  SDValue And = buildNativeAndConst(DAG, DL, LHS, Ceff, CCVT);
+  SDValue And = buildNativeAndConst(DAG, DL, LHS, Ceff);
   if (!And)
     return SDValue(); // too fragmented -> libcall
 
@@ -2487,23 +2375,58 @@ SDValue McasmTargetLowering::lowerI32AndOrXor(SDValue Op,
   return DAG.getNode(ISD::SUB, DL, VT, XC, TwoAnd);
 }
 
-// Rewrite a disjoint (no common set bits) i32 OR into a native ADD.  This must
-// run while the operands still have clean known-bits (before shift lowering
-// turns them into mul/div and loses that information).  The generic
-// add -> disjoint-or canonicalization is disabled for mcasm (see
-// DAGCombiner::visitADD) so this does not ping-pong.
 SDValue McasmTargetLowering::PerformDAGCombine(SDNode *N,
                                                DAGCombinerInfo &DCI) const {
-  if (N->getOpcode() != ISD::OR || N->getValueType(0) != MVT::i32)
+  if (N->getValueType(0) != MVT::i32)
     return SDValue();
 
   SelectionDAG &DAG = DCI.DAG;
-  SDValue N0 = N->getOperand(0);
-  SDValue N1 = N->getOperand(1);
-  if (!DAG.haveNoCommonBitsSet(N0, N1))
-    return SDValue();
-
-  return DAG.getNode(ISD::ADD, SDLoc(N), MVT::i32, N0, N1);
+  SDValue L = N->getOperand(0), R = N->getOperand(1);
+  switch (N->getOpcode()) {
+  case ISD::AND: {
+    // (X >> N) & (2^W - 1) only observes the low W quotient bits.
+    // A floor division needs no sign correction when N + W <= 32.
+    auto *Mask = dyn_cast<ConstantSDNode>(R);
+    if (!Mask || !Mask->getAPIntValue().isMask() || L.getOpcode() != ISD::SRL ||
+        !L.hasOneUse())
+      break;
+    unsigned Width = Mask->getAPIntValue().popcount();
+    if (!Width || Width >= 31)
+      break;
+    SDLoc DL(N);
+    SDValue X = L.getOperand(0), Amt = L.getOperand(1);
+    SDValue Q;
+    if (auto *Shift = dyn_cast<ConstantSDNode>(Amt)) {
+      uint64_t K = Shift->getZExtValue();
+      if (K == 0 || K > 32 - Width)
+        break;
+      Q = buildNativeSrlSra(DAG, DL, X, K, true);
+    } else {
+      // A defined variable i32 shift is at most 31.
+      if (Width != 1 || Amt.getValueType() != MVT::i32)
+        break;
+      Q = ShiftScale(DAG, DL, Amt).ashr(X);
+    }
+    return floorPow2(DAG, DL, Q, Width, true);
+  }
+  case ISD::UDIV:
+  case ISD::UREM:
+  case ISD::SDIV:
+  case ISD::SREM:
+    if (DAG.SignBitIsZero(L) && DAG.SignBitIsZero(R)) {
+      bool Rem = N->getOpcode() == ISD::UREM || N->getOpcode() == ISD::SREM;
+      return DAG.getNode(Rem ? McasmISD::FLOOR_REM : McasmISD::FLOOR_DIV,
+                         SDLoc(N), MVT::i32, L, R);
+    }
+    break;
+  case ISD::OR:
+  case ISD::XOR:
+    if ((N->getOpcode() == ISD::OR && N->getFlags().hasDisjoint()) ||
+        DAG.haveNoCommonBitsSet(L, R))
+      return DAG.getNode(ISD::ADD, SDLoc(N), MVT::i32, L, R);
+    break;
+  }
+  return SDValue();
 }
 
 //===----------------------------------------------------------------------===//
