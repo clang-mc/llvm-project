@@ -21,6 +21,14 @@ define void @begin_const() {
   ret void
 }
 
+; The GEP addend addresses the second byte of a packed static slot.
+; CHECK-LABEL: begin_at_offset:
+; CHECK: inline data modify storage std:vm s1 set value {str: "f", next: ""}
+define void @begin_at_offset() {
+  call void @llvm.mcasm.str.begin(ptr getelementptr (i8, ptr @s1f, i32 1), ptr @__mc_state)
+  ret void
+}
+
 ; append(const) -> stage into s1.next then merge once, length-independent.
 ; CHECK-LABEL: append_const:
 ; CHECK: inline data modify storage std:vm s1.next set value "f"
