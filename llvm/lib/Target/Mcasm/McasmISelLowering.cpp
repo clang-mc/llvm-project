@@ -681,6 +681,28 @@ SDValue McasmTargetLowering::LowerCall(
   if (IsTailCall)
     IsTailCall = IsEligibleForTailCallOptimization(CLI, ArgLocs, CCInfo);
 
+  // The ABI passes a byval aggregate as a pointer to the caller's private
+  // copy. Materialize it before CALLSEQ_START: a large copy can itself call
+  // memcpy. The callee may write the copy even if an alias to the original
+  // object is passed in another argument. Byval already rules out tail calls.
+  for (unsigned I = 0, E = Outs.size(); I != E; ++I) {
+    const ISD::ArgFlagsTy &Flags = Outs[I].Flags;
+    if (!Flags.isByVal())
+      continue;
+    unsigned Size = Flags.getByValSize();
+    Align Alignment = Flags.getNonZeroByValAlign();
+    int FI = MF.getFrameInfo().CreateStackObject(
+        std::max(1u, Size), std::max(Align(4), Alignment), /*isSS=*/false);
+    SDValue Copy = DAG.getFrameIndex(FI, MVT::i32);
+    Chain = DAG.getMemcpy(Chain, dl, Copy, OutVals[I],
+                          DAG.getConstant(Size, dl, MVT::i32), Alignment,
+                          /*IsVolatile=*/false, /*AlwaysInline=*/false,
+                          /*CI=*/nullptr, /*OverrideTailCall=*/false,
+                          MachinePointerInfo::getFixedStack(MF, FI),
+                          MachinePointerInfo());
+    OutVals[I] = Copy;
+  }
+
   // A tail call reuses the caller's incoming argument area for any outgoing
   // stack arguments (see below) and therefore emits no call-frame sequence.
   // Only a normal call brackets its stack arguments with CALLSEQ_START/END.
