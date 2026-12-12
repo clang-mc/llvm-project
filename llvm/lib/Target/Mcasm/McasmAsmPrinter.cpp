@@ -33,6 +33,7 @@
 #include "TargetInfo/McasmTargetInfo.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/CodeGen/ISDOpcodes.h"
 #include "llvm/CodeGen/MachineConstantPool.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineInstr.h"
@@ -690,6 +691,14 @@ void McasmAsmPrinter::emitStartOfAsmFile(Module &M) {
   MCASM_DEBUG_LOG("DEBUG: McasmAsmPrinter::emitStartOfAsmFile completed\n");
 }
 
+static void emitNibbleLookup(MCStreamer &Out, StringRef Index) {
+  Out.emitRawText(Twine("\tinline execute store result storage std:vm bitand.idx "
+                        "int 1 run scoreboard players get ") +
+                  Index + " vm_regs");
+  Out.emitRawText("\tinline function std:_internal/bit_and_nibble "
+                  "with storage std:vm bitand");
+}
+
 // Each requested digit pattern gets one leaf routine, including when the
 // program includes separately compiled library bundles. Its private calling
 // convention is fully described by LOOKUP_AND. No VM stack frame is needed.
@@ -722,10 +731,7 @@ static void emitAndHelper(MCStreamer &Out, unsigned Digits) {
     Out.emitRawText("\tmov\tt3, t5");
     Out.emitRawText("\trem\tt3, t6");
     Out.emitRawText("\tadd\trax, t3");
-    Out.emitRawText("\tinline execute store result storage std:vm bitand.idx "
-                    "int 1 run scoreboard players get rax vm_regs");
-    Out.emitRawText("\tinline function std:_internal/bit_and_nibble "
-                    "with storage std:vm bitand");
+    emitNibbleLookup(Out, "rax");
     if (Shift)
       Out.emitRawText("\tmul\trax, " + utostr(1u << Shift));
     // Keep the last sum in the return register.
@@ -998,8 +1004,63 @@ void McasmAsmPrinter::emitFunctionEntryLabel() {
   MCASM_DEBUG_LOG("DEBUG: McasmAsmPrinter::emitFunctionEntryLabel completed\n");
 }
 
+static StringRef scorePredicate(ISD::CondCode CC) {
+  switch (CC) {
+  case ISD::SETEQ:
+  case ISD::SETNE:
+    return "=";
+  case ISD::SETLT:
+    return "<";
+  case ISD::SETLE:
+    return "<=";
+  case ISD::SETGT:
+    return ">";
+  case ISD::SETGE:
+    return ">=";
+  default:
+    llvm_unreachable("expected a signed score comparison");
+  }
+}
+
 void McasmAsmPrinter::emitInstruction(const MachineInstr *MI) {
   MCASM_DEBUG_LOG("DEBUG: McasmAsmPrinter::emitInstruction called, Opcode=%u\n", MI->getOpcode());
+
+  if (MI->getOpcode() == Mcasm::SETCC32rri ||
+      MI->getOpcode() == Mcasm::SETCC32rii) {
+    auto Reg = [&](unsigned I) {
+      return McasmInstPrinter::getRegisterName(MI->getOperand(I).getReg());
+    };
+    auto CC = static_cast<ISD::CondCode>(MI->getOperand(3).getImm());
+    bool Negate = CC == ISD::SETNE;
+    std::string Predicate;
+    if (MI->getOperand(2).isImm()) {
+      // Invert inclusive ranges for strict comparisons so neither endpoint
+      // needs arithmetic at INT_MIN or INT_MAX.
+      bool Lower = CC == ISD::SETGE || CC == ISD::SETLT;
+      bool Upper = CC == ISD::SETLE || CC == ISD::SETGT;
+      Negate |= CC == ISD::SETLT || CC == ISD::SETGT;
+      Predicate = (Twine("matches ") + (Upper ? ".." : "") +
+                   Twine(int32_t(MI->getOperand(2).getImm())) +
+                   (Lower ? ".." : "")).str();
+    } else {
+      Predicate = (scorePredicate(CC) + " " + Reg(2) + " vm_regs").str();
+    }
+    OutStreamer->emitRawText(
+        Twine("\tinline execute store success score ") + Reg(0) + " vm_regs " +
+        (Negate ? "unless" : "if") + " score " + Reg(1) + " vm_regs " +
+        Predicate);
+    return;
+  }
+
+  if (MI->getOpcode() == Mcasm::LOOKUP_NIBBLE) {
+    Register Index = MI->getOperand(1).getReg();
+    Register Dst = MI->getOperand(0).getReg();
+    emitNibbleLookup(*OutStreamer, McasmInstPrinter::getRegisterName(Index));
+    if (Dst != Mcasm::rax)
+      OutStreamer->emitRawText(Twine("\tmov\t") +
+                               McasmInstPrinter::getRegisterName(Dst) + ", rax");
+    return;
+  }
 
   if (MI->getOpcode() == Mcasm::LOOKUP_AND) {
     Register Dst = MI->getOperand(0).getReg();

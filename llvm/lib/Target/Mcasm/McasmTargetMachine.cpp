@@ -57,13 +57,15 @@ class McasmTTIImpl : public BasicTTIImplBase<McasmTTIImpl> {
 
   const McasmSubtarget *ST;
   const McasmTargetLowering *TLI;
-  bool EnableLookup;
+  bool Specialize;
 
   // A shared helper has a fixed argument/result cost plus approximately
   // fourteen scoreboard and macro commands per active base-16 digit.
   unsigned lookupCost(uint32_t Mask) const {
-    return EnableLookup ? 6 + 14 * llvm::popcount(getMcasmAndDigits(Mask))
-                        : 200;
+    unsigned Digits = Specialize ? llvm::popcount(getMcasmAndDigits(Mask)) : 8;
+    if (Digits == 1)
+      return (Mask & 15) ? 12 : 18;
+    return 6 + 14 * Digits;
   }
 
   const McasmSubtarget *getST() const { return ST; }
@@ -73,7 +75,7 @@ public:
   explicit McasmTTIImpl(const McasmTargetMachine *TM, const Function &F)
       : BaseT(TM, F.getDataLayout()), ST(TM->getSubtargetImpl(F)),
         TLI(ST->getTargetLowering()),
-        EnableLookup(useMcasmLookup(F, TM->getOptLevel())) {}
+        Specialize(specializeMcasmLookups(F, TM->getOptLevel())) {}
 
   // The generic TTI assumes eight vector registers. Mcasm only has
   // scalar scores, so SLP cannot amortize an expensive scalar operation
@@ -136,7 +138,7 @@ public:
               unsigned Bits = llvm::popcount(Common);
               if (!Bits)
                 return 1;
-              if (Bits == 1 || (useMcasmBitProducts(Common, EnableLookup) &&
+              if (Bits == 1 || (useMcasmBitProducts(Common, Specialize) &&
                                 !BO->getFunction()->hasOptSize()))
                 return 8 * Bits;
               return lookupCost(Common);

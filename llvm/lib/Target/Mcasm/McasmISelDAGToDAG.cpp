@@ -121,14 +121,19 @@ void McasmDAGToDAGISel::Select(SDNode *N) {
     return;
   }
 
-  // SETCC_DIA → SETCC32rri (expanded later by EmitInstrWithCustomInserter)
-  if (N->getOpcode() == McasmISD::SETCC_DIA) {
+  // Keep the predicate and both inputs together through allocation.
+  if (N->getOpcode() == McasmISD::SETCC_SCORE) {
     SDLoc DL(N);
     ISD::CondCode CC = cast<CondCodeSDNode>(N->getOperand(2))->get();
     SDValue CCVal = CurDAG->getTargetConstant((int64_t)CC, DL, MVT::i64);
-    SDNode *Res = CurDAG->getMachineNode(
-        Mcasm::SETCC32rri, DL, MVT::i32,
-        {N->getOperand(0), N->getOperand(1), CCVal});
+    SDValue RHS = N->getOperand(1);
+    unsigned Opcode = Mcasm::SETCC32rri;
+    if (auto *C = dyn_cast<ConstantSDNode>(RHS)) {
+      RHS = CurDAG->getTargetConstant(C->getAPIntValue(), DL, MVT::i32);
+      Opcode = Mcasm::SETCC32rii;
+    }
+    SDNode *Res = CurDAG->getMachineNode(Opcode, DL, MVT::i32,
+                                         {N->getOperand(0), RHS, CCVal});
     ReplaceNode(N, Res);
     return;
   }

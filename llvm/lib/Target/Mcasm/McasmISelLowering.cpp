@@ -332,10 +332,8 @@ McasmTargetLowering::McasmTargetLowering(const McasmTargetMachine &TM,
   setOperationAction(ISD::SRL, MVT::i32, Custom);
   setOperationAction(ISD::SRA, MVT::i32, Custom);
 
-  // Comparison operations
-  // mcasm has no native setcc result instruction. Keep custom lowering for
-  // standalone compare-to-bool values, but prefer CFG-based lowering for
-  // select-like constructs to avoid introducing soft bitop libcalls.
+  // Store-success predicates define the whole register, including on failure.
+  setBooleanContents(ZeroOrOneBooleanContent);
   setOperationAction(ISD::SETCC, MVT::i32, Custom);
 
   // Control flow operations
@@ -1013,11 +1011,13 @@ const char *McasmTargetLowering::getTargetNodeName(unsigned Opcode) const {
   case McasmISD::FunctionWrapper: return "McasmISD::FunctionWrapper";
   case McasmISD::LOOKUP_AND:
     return "McasmISD::LOOKUP_AND";
+  case McasmISD::LOOKUP_NIBBLE:
+    return "McasmISD::LOOKUP_NIBBLE";
   case McasmISD::FLOOR_DIV:
     return "McasmISD::FLOOR_DIV";
   case McasmISD::FLOOR_REM:
     return "McasmISD::FLOOR_REM";
-  case McasmISD::SETCC_DIA:       return "McasmISD::SETCC_DIA";
+  case McasmISD::SETCC_SCORE:     return "McasmISD::SETCC_SCORE";
   }
 }
 
@@ -1301,35 +1301,11 @@ SDValue McasmTargetLowering::LowerOperation(SDValue Op, SelectionDAG &DAG) const
   case ISD::INTRINSIC_VOID:
     return lowerINTRINSIC_VOID(Op, DAG);
 
-  // Prefer scoreboard arithmetic and shared digit lookups at speed levels.
   case ISD::AND:
-    if (Op.getValueType() == MVT::i32) {
-      if (SDValue V = lowerI32AndOrXor(Op, DAG))
-        return V;
-      return LowerI32BitLibCall(Op, DAG, "__bit_and",
-                                {Op.getOperand(0), Op.getOperand(1)});
-    }
-    break;
   case ISD::OR:
-    if (Op.getValueType() == MVT::i32) {
-      if (SDValue V = lowerI32AndOrXor(Op, DAG))
-        return V;
-      return LowerI32BitLibCall(Op, DAG, "__bit_or",
-                                {Op.getOperand(0), Op.getOperand(1)});
-    }
-    break;
   case ISD::XOR:
-    if (Op.getValueType() == MVT::i32) {
-      if (SDValue V = lowerI32AndOrXor(Op, DAG))
-        return V;
-      SDValue LHS = Op.getOperand(0);
-      SDValue RHS = Op.getOperand(1);
-      if (auto *C = dyn_cast<ConstantSDNode>(RHS); C && C->isAllOnes())
-        return LowerI32BitLibCall(Op, DAG, "__bit_not", {LHS});
-      if (auto *C = dyn_cast<ConstantSDNode>(LHS); C && C->isAllOnes())
-        return LowerI32BitLibCall(Op, DAG, "__bit_not", {RHS});
-      return LowerI32BitLibCall(Op, DAG, "__bit_xor", {LHS, RHS});
-    }
+    if (Op.getValueType() == MVT::i32)
+      return lowerI32AndOrXor(Op, DAG);
     break;
   case ISD::SHL:
   case ISD::SRL:
@@ -1785,7 +1761,7 @@ SDValue McasmTargetLowering::lowerBR_CC(SDValue Op, SelectionDAG &DAG) const {
   // mcasm only has signed comparison instructions (JG/JL/JGE/JLE).
   // Convert unsigned comparisons to signed by adding 0x80000000 to both
   // operands.  ADD(x, 0x80000000) ≡ XOR(x, 0x80000000) mod 2^32;
-  // ADD is Legal (not Custom), avoiding libcalls in the branch path.
+  // ADD is already legal and flips the sign bit modulo 2^32.
   MVT OpVT = LHS.getSimpleValueType();
   if (OpVT == MVT::i32) {
     SDValue MSB = DAG.getConstant(0x80000000U, DL, MVT::i32);
@@ -1840,7 +1816,7 @@ SDValue McasmTargetLowering::lowerCountZeros(SDValue Op,
       Op.getOpcode() == ISD::CTLZ || Op.getOpcode() == ISD::CTLZ_ZERO_UNDEF;
   auto C = [&](unsigned V) { return DAG.getConstant(V, DL, VT); };
   auto Compare = [&](SDValue L, SDValue R, ISD::CondCode CC) {
-    return DAG.getNode(McasmISD::SETCC_DIA, DL, VT, L, R, DAG.getCondCode(CC));
+    return DAG.getNode(McasmISD::SETCC_SCORE, DL, VT, L, R, DAG.getCondCode(CC));
   };
   SDValue Orig = Op.getOperand(0), X = Orig, Count = C(0);
   for (unsigned K = 16; K; K >>= 1) {
@@ -1901,8 +1877,7 @@ SDValue McasmTargetLowering::lowerSETCC(SDValue Op, SelectionDAG &DAG) const {
 
   // Convert unsigned comparisons to signed by flipping the MSB.
   // ADD(x, 0x80000000) == XOR(x, 0x80000000) mod 2^32 (MSB toggles, carry
-  // discarded).  We use ADD (Legal) instead of XOR (Custom) to avoid emitting
-  // a __bit_xor libcall for every comparison.
+  // discarded). ADD is already legal on this target.
   SDValue MSB = DAG.getConstant(0x80000000U, DL, MVT::i32);
   auto flipMSB = [&](SDValue V) {
     return DAG.getNode(ISD::ADD, DL, MVT::i32, V, MSB);
@@ -1924,10 +1899,8 @@ SDValue McasmTargetLowering::lowerSETCC(SDValue Op, SelectionDAG &DAG) const {
     break;
   }
 
-  // Emit SETCC_DIA(LHS, RHS, signed_CC): selected to SETCC32rri pseudo and
-  // then expanded by EmitInstrWithCustomInserter into a conditional-jump
-  // diamond.  Zero Custom bit-op libcalls are emitted.
-  return DAG.getNode(McasmISD::SETCC_DIA, DL, MVT::i32,
+  // Materialize a 0/1 result with the VM score predicate.
+  return DAG.getNode(McasmISD::SETCC_SCORE, DL, MVT::i32,
                      LHS, RHS, DAG.getCondCode(CC));
 }
 
@@ -2299,7 +2272,7 @@ SDValue McasmTargetLowering::lowerI32Shift(SDValue Op, SelectionDAG &DAG) const 
   if (N == 0)
     return X;
 
-  // Constant shifts of 32 or more are UB in IR; match the __bit_* routines:
+  // Out-of-range shifts are poison in IR. Keep the VM convention:
   // shl/srl -> 0, sra -> sign splat (shift by 31).
   if (N >= 32) {
     if (Opc == ISD::SRA)
@@ -2336,16 +2309,37 @@ unsigned McasmTargetLowering::ComputeNumSignBitsForTargetNode(
                                                          Depth);
 }
 
-// Keep the intersection visible to CSE, but postpone expansion until
+// Keep intersections visible to CSE and expand multi-digit lookups only
 // after register allocation. Scheduling the individual digits of several
 // independent intersections together creates long, overlapping live ranges.
 static SDValue buildLookupAnd(SelectionDAG &DAG, const SDLoc &DL, SDValue X,
                               SDValue Y, uint32_t Mask = UINT32_MAX) {
-  KnownBits A = DAG.computeKnownBits(X), B = DAG.computeKnownBits(Y);
-  Mask &= (~(A.Zero | B.Zero)).getZExtValue();
+  if (specializeMcasmLookups(DAG.getMachineFunction().getFunction(),
+                             DAG.getOptLevel())) {
+    KnownBits A = DAG.computeKnownBits(X), B = DAG.computeKnownBits(Y);
+    Mask &= (~(A.Zero | B.Zero)).getZExtValue();
+  } else {
+    // Keep all call sites on a single helper, even across library bundles.
+    Mask = UINT32_MAX;
+  }
   if (!Mask)
     return DAG.getConstant(0, DL, MVT::i32);
-  SDValue D = DAG.getTargetConstant(getMcasmAndDigits(Mask), DL, MVT::i32);
+  unsigned Digits = getMcasmAndDigits(Mask);
+  if (isPowerOf2_32(Digits)) {
+    // A single digit needs no accumulator or running quotients. Keep the
+    // packed index in the DAG so register allocation can reuse dying inputs.
+    unsigned Shift = 4 * llvm::countr_zero(Digits);
+    auto Digit = [&](SDValue V) {
+      if (Shift)
+        V = floorPow2(DAG, DL, V, Shift);
+      return floorPow2(DAG, DL, V, 4, true);
+    };
+    SDValue Index = DAG.getNode(ISD::ADD, DL, MVT::i32,
+                                buildNativeShl(DAG, DL, Digit(X), 4), Digit(Y));
+    SDValue Value = DAG.getNode(McasmISD::LOOKUP_NIBBLE, DL, MVT::i32, Index);
+    return buildNativeShl(DAG, DL, Value, Shift);
+  }
+  SDValue D = DAG.getTargetConstant(Digits, DL, MVT::i32);
   // Commuted inputs can arise when combining AND with OR or XOR.
   if (SDNode *Other = DAG.getNodeIfExists(McasmISD::LOOKUP_AND,
                                           DAG.getVTList(MVT::i32), {Y, X, D}))
@@ -2382,12 +2376,9 @@ SDValue McasmTargetLowering::lowerI32AndOrXor(SDValue Op,
         buildNativeAndConst(DAG, DL, LHS, CV & ~KnownX.Zero.getZExtValue());
   }
   if (!Common) {
-    if (!useMcasmLookup(DAG.getMachineFunction().getFunction(),
-                        DAG.getOptLevel()))
-      return SDValue();
-    // SETCC_DIA produces exactly zero or one. The product is the AND.
-    if (LHS.getOpcode() == McasmISD::SETCC_DIA &&
-        RHS.getOpcode() == McasmISD::SETCC_DIA)
+    // SETCC_SCORE produces exactly zero or one. The product is the AND.
+    if (LHS.getOpcode() == McasmISD::SETCC_SCORE &&
+        RHS.getOpcode() == McasmISD::SETCC_SCORE)
       Common = DAG.getNode(ISD::MUL, DL, VT, LHS, RHS);
     // An all-zero or all-one word selects zero or the other operand.
     else if (DAG.ComputeNumSignBits(LHS) == 32 ||
@@ -2426,7 +2417,7 @@ static SDValue combineBitTest(SDNode *N, SelectionDAG &DAG) {
   } else {
     bool Branch = U->getOpcode() == ISD::BR_CC;
     if (!Branch && U->getOpcode() != ISD::SETCC &&
-        U->getOpcode() != McasmISD::SETCC_DIA)
+        U->getOpcode() != McasmISD::SETCC_SCORE)
       return SDValue();
     auto *C = dyn_cast<ConstantSDNode>(U->getOperand(Branch ? 3 : 1));
     if (!C)
@@ -2437,7 +2428,7 @@ static SDValue combineBitTest(SDNode *N, SelectionDAG &DAG) {
       // Add two 0/1 flags: adding the original words could wrap to zero.
       auto Nonzero = [&](SDValue V) {
         bool Diff = V.getOpcode() == ISD::XOR && V.hasOneUse();
-        return DAG.getNode(McasmISD::SETCC_DIA, DL, VT,
+        return DAG.getNode(McasmISD::SETCC_SCORE, DL, VT,
                            Diff ? V.getOperand(0) : V,
                            Diff ? V.getOperand(1) : DAG.getConstant(0, DL, VT),
                            DAG.getCondCode(ISD::SETNE));
@@ -2520,9 +2511,9 @@ SDValue McasmTargetLowering::PerformDAGCombine(SDNode *N,
 
   SelectionDAG &DAG = DCI.DAG;
   SDValue L = N->getOperand(0), R = N->getOperand(1);
-  bool EnableLookup =
-      useMcasmLookup(DAG.getMachineFunction().getFunction(), DAG.getOptLevel());
-  if (EnableLookup) {
+  bool Specialize =
+      specializeMcasmLookups(DAG.getMachineFunction().getFunction(), DAG.getOptLevel());
+  if (Specialize) {
     if (N->getOpcode() == ISD::AND || N->getOpcode() == ISD::OR ||
         N->getOpcode() == ISD::XOR)
       if (SDValue V = combineBitTest(N, DAG))
@@ -2575,7 +2566,7 @@ SDValue McasmTargetLowering::PerformDAGCombine(SDNode *N,
       return DAG.getNode(ISD::ADD, SDLoc(N), MVT::i32, L, R);
     // A shift can expose a narrow overlap that disappears when legalized
     // to scoreboard arithmetic. Capture that information while available.
-    if (EnableLookup && !isa<ConstantSDNode>(L) && !isa<ConstantSDNode>(R) &&
+    if (Specialize && !isa<ConstantSDNode>(L) && !isa<ConstantSDNode>(R) &&
         (L.getOpcode() == ISD::SRL || L.getOpcode() == ISD::SHL ||
          R.getOpcode() == ISD::SRL || R.getOpcode() == ISD::SHL))
       return lowerI32AndOrXor(SDValue(N, 0), DAG);
@@ -2722,28 +2713,6 @@ SDValue McasmTargetLowering::lowerINTRINSIC_VOID(SDValue Op,
   return Res.second; // the call's output chain
 }
 
-SDValue McasmTargetLowering::LowerI32BitLibCall(SDValue Op, SelectionDAG &DAG,
-                                                StringRef Name,
-                                                ArrayRef<SDValue> ArgsIn) const {
-  SDLoc DL(Op);
-  assert(Op.getValueType() == MVT::i32 && "expected i32 bit-op libcall");
-
-  Type *I32Ty = Type::getInt32Ty(*DAG.getContext());
-
-  TargetLowering::ArgListTy Args;
-  for (SDValue V : ArgsIn)
-    Args.emplace_back(V, I32Ty);
-
-  SDValue Callee = DAG.getExternalSymbol(Name.data(), getPointerTy(DAG.getDataLayout()));
-
-  TargetLowering::CallLoweringInfo CLI(DAG);
-  CLI.setDebugLoc(DL)
-      .setChain(DAG.getEntryNode())
-      .setLibCallee(CallingConv::C, I32Ty, Callee, std::move(Args));
-
-  return LowerCallTo(CLI).first;
-}
-
 // Lower i64 operations to libcalls
 // This bypasses LLVM's type legalization which doesn't work for mcasm
 SDValue McasmTargetLowering::LowerI64LibCall(SDValue Op, SelectionDAG &DAG,
@@ -2762,105 +2731,3 @@ SDValue McasmTargetLowering::LowerI64LibCall(SDValue Op, SelectionDAG &DAG,
 
   return CallResult.first;
 }
-
-//===----------------------------------------------------------------------===//
-// SETCC32rri pseudo expansion (EmitInstrWithCustomInserter)
-//===----------------------------------------------------------------------===//
-//
-// Expands SETCC32rri into a conditional-jump diamond:
-//
-//   OrigBB:
-//     jcc LHS, RHS, TrueBB   (condition holds)
-//     [fall-through to FalseBB]
-//   FalseBB:
-//     FalseReg = MOV 0
-//     [fall-through to DoneBB]
-//   TrueBB:
-//     TrueReg = MOV 1
-//     [fall-through to DoneBB]
-//   DoneBB:
-//     Dst = PHI [FalseReg, FalseBB] [TrueReg, TrueBB]
-//     [remainder of original BB]
-
-static unsigned condCodeToJccOpcode(ISD::CondCode CC) {
-  switch (CC) {
-  default: llvm_unreachable("Unsupported CondCode in SETCC diamond");
-  case ISD::SETLT:  return Mcasm::JL32rr;
-  case ISD::SETLE:  return Mcasm::JLE32rr;
-  case ISD::SETGT:  return Mcasm::JG32rr;
-  case ISD::SETGE:  return Mcasm::JGE32rr;
-  case ISD::SETEQ:  return Mcasm::JE32rr;
-  case ISD::SETNE:  return Mcasm::JNE32rr;
-  }
-}
-
-MachineBasicBlock *McasmTargetLowering::EmitInstrWithCustomInserter(
-    MachineInstr &MI, MachineBasicBlock *BB) const {
-  assert(MI.getOpcode() == Mcasm::SETCC32rri &&
-         "EmitInstrWithCustomInserter: unexpected opcode");
-
-  MachineFunction &MF = *BB->getParent();
-  MachineRegisterInfo &MRI = MF.getRegInfo();
-  const TargetInstrInfo &TII = *MF.getSubtarget().getInstrInfo();
-  DebugLoc DL = MI.getDebugLoc();
-
-  Register DstReg = MI.getOperand(0).getReg();
-  Register LHSReg = MI.getOperand(1).getReg();
-  Register RHSReg = MI.getOperand(2).getReg();
-  ISD::CondCode CC = (ISD::CondCode)MI.getOperand(3).getImm();
-  unsigned JccOpc = condCodeToJccOpcode(CC);
-
-  MachineBasicBlock *OrigBB = BB;
-  const BasicBlock *LLVMBB = OrigBB->getBasicBlock();
-  const TargetRegisterClass *RC = MRI.getRegClass(DstReg);
-
-  // Triangle CFG (only two new blocks, no explicit unconditional jump needed):
-  //
-  //   OrigBB:  TrueReg = 1; jcc LHS,RHS,DoneBB   (taken when cond holds)
-  //            [fall-through to FalseBB]
-  //   FalseBB: FalseReg = 0
-  //            [fall-through to DoneBB]
-  //   DoneBB:  Dst = PHI [TrueReg, OrigBB] [FalseReg, FalseBB]
-  //            [remainder of original BB]
-  //
-  // Layout order OrigBB, FalseBB, DoneBB keeps every CFG edge consistent with a
-  // physical fall-through (DoneBB sits right before OrigBB's old successor).
-  MachineBasicBlock *FalseBB = MF.CreateMachineBasicBlock(LLVMBB);
-  MachineBasicBlock *DoneBB  = MF.CreateMachineBasicBlock(LLVMBB);
-
-  MachineFunction::iterator InsertPos = ++OrigBB->getIterator();
-  MF.insert(InsertPos, FalseBB);
-  MF.insert(InsertPos, DoneBB);
-
-  // Move rest of OrigBB (after MI) and its outgoing edges into DoneBB.
-  // transferSuccessorsAndUpdatePHIs (not transferSuccessors) rewrites PHIs in
-  // the successor blocks so their incoming-block operand for the moved edges
-  // refers to DoneBB instead of OrigBB.  Without it, a SETCC inside a loop
-  // produces "PHI operand is not in the CFG" and crashes register allocation.
-  DoneBB->splice(DoneBB->begin(), OrigBB,
-                 std::next(MI.getIterator()), OrigBB->end());
-  DoneBB->transferSuccessorsAndUpdatePHIs(OrigBB);
-
-  // OrigBB: TrueReg = 1; jcc → DoneBB (taken when condition holds);
-  //         fall-through → FalseBB
-  Register TrueReg = MRI.createVirtualRegister(RC);
-  BuildMI(OrigBB, DL, TII.get(Mcasm::MOV32ri), TrueReg).addImm(1);
-  BuildMI(OrigBB, DL, TII.get(JccOpc))
-      .addReg(LHSReg).addReg(RHSReg).addMBB(DoneBB);
-  OrigBB->addSuccessor(FalseBB);
-  OrigBB->addSuccessor(DoneBB);
-
-  // FalseBB: FalseReg = 0; fall-through → DoneBB
-  Register FalseReg = MRI.createVirtualRegister(RC);
-  BuildMI(FalseBB, DL, TII.get(Mcasm::MOV32ri), FalseReg).addImm(0);
-  FalseBB->addSuccessor(DoneBB);
-
-  // DoneBB: PHI selects result (TrueReg if jcc taken, else FalseReg)
-  BuildMI(*DoneBB, DoneBB->begin(), DL, TII.get(TargetOpcode::PHI), DstReg)
-      .addReg(TrueReg).addMBB(OrigBB)
-      .addReg(FalseReg).addMBB(FalseBB);
-
-  MI.eraseFromParent();
-  return DoneBB;
-}
-

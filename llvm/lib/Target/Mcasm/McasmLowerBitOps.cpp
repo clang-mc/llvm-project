@@ -26,7 +26,7 @@
 
 using namespace llvm;
 
-bool llvm::useMcasmLookup(const Function &F, CodeGenOptLevel OptLevel) {
+bool llvm::specializeMcasmLookups(const Function &F, CodeGenOptLevel OptLevel) {
   return OptLevel >= CodeGenOptLevel::Default && !F.hasOptSize() &&
          !F.hasOptNone();
 }
@@ -45,9 +45,9 @@ uint32_t llvm::getMcasmBitOverlap(const BinaryOperator &BO) {
 
 namespace {
 
-static cl::opt<bool> McasmLowerBitopsToLibcalls(
+static cl::opt<bool> McasmLowerBitOps(
     "mcasm-lower-bitops-to-libcalls", cl::Hidden, cl::init(true),
-    cl::desc("Simplify bit operations and lower fallback calls before ISel"));
+    cl::desc("Simplify bit operations before ISel"));
 
 class McasmLowerBitOpsPass final : public ModulePass {
 public:
@@ -64,22 +64,10 @@ private:
 char McasmLowerBitOpsPass::ID = 0;
 
 static bool isRuntimeFunctionName(StringRef N) {
-  return N == "__bit_and" || N == "__bit_or" || N == "__bit_xor" ||
-         N == "__bit_not" || N == "__bit_shl" || N == "__bit_shr" ||
-         N == "__bit_sar" || N == "__pow2u" || N == "__adddi3" ||
-         N == "__subdi3";
+  return N == "__pow2u" || N == "__adddi3" || N == "__subdi3";
 }
 
-static FunctionCallee getFn(Module &M, StringRef Name, Type *RetTy,
-                            ArrayRef<Type *> Args) {
-  return M.getOrInsertFunction(Name, FunctionType::get(RetTy, Args, false));
-}
-
-// i32 bit-ops with a compile-time constant operand are lowered natively by the
-// backend (SelectionDAG) into mul/div/add/sub sequences, avoiding the __bit_*
-// libcalls.  Detect those here so the IR pass leaves them alone and they reach
-// the DAG.  For and/or/xor a constant on either side qualifies; for the shifts
-// the shift amount (operand 1) must be constant.
+// Leave constants for SelectionDAG to lower to scoreboard arithmetic.
 static bool hasNativeConstBitOp(BinaryOperator *BO) {
   if (!BO->getType()->isIntegerTy(32))
     return false;
@@ -323,7 +311,7 @@ static Value *tryVariableMask(IRBuilder<> &B, Value *X, Value *Mask) {
 }
 
 // Replace bitwise operations while the operands still expose known bits.
-static Value *tryNativeBitOp(BinaryOperator &BO, bool EnableLookup) {
+static Value *tryNativeBitOp(BinaryOperator &BO, bool Specialize) {
   if (!BO.getType()->isIntegerTy(32) || hasNativeConstBitOp(&BO))
     return nullptr;
   IRBuilder<> B(&BO);
@@ -366,7 +354,7 @@ static Value *tryNativeBitOp(BinaryOperator &BO, bool EnableLookup) {
     Common = tryVariableMask(B, R, L);
   if (!Common) {
     unsigned Bits = llvm::popcount(Overlap);
-    if (!useMcasmBitProducts(Overlap, EnableLookup) ||
+    if (!useMcasmBitProducts(Overlap, Specialize) ||
         (BO.getFunction()->hasOptSize() && Bits > 1))
       return nullptr;
     // For a small overlap compute just the common digits. Scale one
@@ -440,7 +428,7 @@ static bool lowerScaledProduct(TruncInst &Trunc, const DataLayout &DL) {
 bool McasmLowerBitOpsPass::runOnModule(Module &M) {
   bool Changed = false;
 
-  if (!McasmLowerBitopsToLibcalls)
+  if (!McasmLowerBitOps)
     return false;
 
   LLVMContext &Ctx = M.getContext();
@@ -478,7 +466,7 @@ bool McasmLowerBitOpsPass::runOnModule(Module &M) {
     if (F.isDeclaration() || isRuntimeFunctionName(F.getName()))
       continue;
 
-    bool EnableLookup = useMcasmLookup(F, OptLevel);
+    bool Specialize = specializeMcasmLookups(F, OptLevel);
     SmallVector<SelectInst *, 32> SelectsToBranchify;
     SmallVector<Instruction *, 16> AbsToBranchify;
     SmallVector<BinaryOperator *, 8> BitOps;
@@ -517,7 +505,7 @@ bool McasmLowerBitOpsPass::runOnModule(Module &M) {
     // Visit consumers first so that masks and shifts on their inputs are
     // still visible to ValueTracking.
     for (BinaryOperator *BO : reverse(BitOps)) {
-      if (Value *V = tryNativeBitOp(*BO, EnableLookup)) {
+      if (Value *V = tryNativeBitOp(*BO, Specialize)) {
         BO->replaceAllUsesWith(V);
         BO->eraseFromParent();
         Changed = true;
@@ -660,25 +648,6 @@ bool McasmLowerBitOpsPass::runOnModule(Module &M) {
           Changed = true;
           continue;
         }
-
-        // Leave intersections visible to SelectionDAG for digit selection
-        // and sharing across AND, OR and XOR. Keep compact libcalls for size.
-        if (EnableLookup)
-          continue;
-        auto *BO = dyn_cast<BinaryOperator>(&I);
-        if (!BO || !BO->isBitwiseLogicOp() || !BO->getType()->isIntegerTy(32) ||
-            hasNativeConstBitOp(BO) || BO->use_empty())
-          continue;
-
-        StringRef Name = BO->getOpcode() == Instruction::And  ? "__bit_and"
-                         : BO->getOpcode() == Instruction::Or ? "__bit_or"
-                                                              : "__bit_xor";
-        FunctionCallee Helper = getFn(M, Name, I32, {I32, I32});
-        IRBuilder<> B(BO);
-        BO->replaceAllUsesWith(
-            B.CreateCall(Helper, {BO->getOperand(0), BO->getOperand(1)}));
-        ToErase.push_back(BO);
-        Changed = true;
       }
     }
 

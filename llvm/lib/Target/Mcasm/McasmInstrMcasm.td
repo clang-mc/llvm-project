@@ -689,12 +689,15 @@ def SAR32mi : Ii32<0xC1, MRM7m, (outs), (ins i32mem:$dst, i32imm:$src),
 // AND32ri/SHL32ri/SAR32ri for these leaked native bit instructions into output.
 
 //===----------------------------------------------------------------------===//
-// SETCC diamond pseudo (lowered by EmitInstrWithCustomInserter)
+// A terminal score test reads both inputs before writing its result.
+// The result may therefore reuse either dying input register.
 //===----------------------------------------------------------------------===//
-// Expands to: jcc LHS, RHS, TrueBB; FalseBB: dst=0; TrueBB: dst=1; PHI
-let usesCustomInserter = 1 in {
+let isPseudo = 1, isCodeGenOnly = 1, hasSideEffects = 0,
+    mayLoad = 0, mayStore = 0 in {
   def SETCC32rri : I<0, Pseudo, (outs GR32:$dst),
                      (ins GR32:$lhs, GR32:$rhs, i64imm:$cc),
-                     "SETCC32rri\t$dst, $lhs, $rhs, $cc", []>;
+                     "# SETCC32rri", []>;
+  def SETCC32rii : I<0, Pseudo, (outs GR32:$dst),
+                     (ins GR32:$lhs, i32imm:$rhs, i64imm:$cc),
+                     "# SETCC32rii", []>;
 }
-
