@@ -55,8 +55,14 @@ std::string llvm::rewriteMcasmSharedName(StringRef Name) {
   return Encoded;
 }
 
+bool llvm::isMcasmFunctionSymbol(const GlobalValue *GV) {
+  // A GlobalAlias has the value type of the declared symbol even though it
+  // is not a Function. Its pointer must use the same representation.
+  return GV->getValueType()->isFunctionTy();
+}
+
 bool llvm::shouldAnonymizeMcasmStaticData(const GlobalValue *GV) {
-  if (isa<Function>(GV))
+  if (isMcasmFunctionSymbol(GV))
     return false;
   const Module *M = GV->getParent();
   if (M) {

@@ -442,8 +442,8 @@ static bool collectMcasmPointerInit(
     McasmAsmPrinter &AP, SmallVectorImpl<McasmRuntimeStaticInitEntry> &Entries) {
   const auto *Stripped = C->stripPointerCasts();
   if (const auto *GV = dyn_cast<GlobalValue>(Stripped)) {
-    Entries.push_back(
-        {Offset, AP.getSymbol(GV)->getName().str(), 0, isa<Function>(GV)});
+    Entries.push_back({Offset, AP.getSymbol(GV)->getName().str(), 0,
+                       isMcasmFunctionSymbol(GV)});
     return true;
   }
 
@@ -461,7 +461,7 @@ static bool collectMcasmPointerInit(
     return false;
 
   Entries.push_back({Offset, AP.getSymbol(BaseGV)->getName().str(),
-                     AddendBits.getSExtValue(), isa<Function>(BaseGV)});
+                     AddendBits.getSExtValue(), isMcasmFunctionSymbol(BaseGV)});
   return true;
 }
 

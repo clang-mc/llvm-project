@@ -26,6 +26,8 @@ class GlobalValue;
 /// Encode a shared mcasm symbol suffix into the restricted character set used
 /// after `_ll_shared:`.
 std::string rewriteMcasmSharedName(StringRef Name);
+/// A callable alias, like its target, denotes an opaque function ID.
+bool isMcasmFunctionSymbol(const GlobalValue *GV);
 bool shouldAnonymizeMcasmStaticData(const GlobalValue *GV);
 
 // Use ELF as base since mcasm primarily targets ELF-like output

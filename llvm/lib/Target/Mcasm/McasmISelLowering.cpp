@@ -19,6 +19,7 @@
 #include "McasmMachineFunctionInfo.h"
 #include "McasmSubtarget.h"
 #include "McasmTargetMachine.h"
+#include "McasmTargetObjectFile.h"
 #include "llvm/CodeGen/CallingConvLower.h"
 #include "llvm/CodeGen/ISDOpcodes.h"
 #include "llvm/CodeGen/MachineBasicBlock.h"
@@ -1086,7 +1087,7 @@ public:
     if (Base.getOpcode() == McasmISD::DATA_ADDRESS)
       Symbol = Base.getOperand(0);
     else if (auto *GA = dyn_cast<GlobalAddressSDNode>(Base)) {
-      if (!isa<Function>(GA->getGlobal())) {
+      if (!isMcasmFunctionSymbol(GA->getGlobal())) {
         Symbol = DAG.getTargetGlobalAddress(GA->getGlobal(), DL, MVT::i32);
         Addend += GA->getOffset();
       }
@@ -1658,10 +1659,7 @@ SDValue McasmTargetLowering::lowerGlobalAddress(SDValue Op,
   // then apply offsets with PTRADD so lowering can preserve byte offsets.
   SDValue TargetAddr = DAG.getTargetGlobalAddress(GV, DL, Ty, 0);
 
-  // Check if this is a function address
-  // Functions require MOVD (more expensive, should be cached)
-  // Data addresses use regular MOV
-  bool isFunction = isa<Function>(GV);
+  bool isFunction = isMcasmFunctionSymbol(GV);
   MCASM_DEBUG_LOG("DEBUG lowerGlobalAddress: GV=%s, isFunction=%d\n",
           GV->getName().str().c_str(), isFunction);
 
@@ -1671,7 +1669,7 @@ SDValue McasmTargetLowering::lowerGlobalAddress(SDValue Op,
     MCASM_DEBUG_LOG("DEBUG: Using FunctionWrapper for %s\n", GV->getName().str().c_str());
     BaseAddr = DAG.getNode(McasmISD::FunctionWrapper, DL, Ty, TargetAddr);
   } else {
-    // Data address - use regular Wrapper -> will match MOV32ri
+    // DATA_ADDRESS converts the physical slot to a C byte address.
     MCASM_DEBUG_LOG("DEBUG: Using Wrapper for %s\n", GV->getName().str().c_str());
     BaseAddr = DAG.getNode(McasmISD::DATA_ADDRESS, DL, Ty, TargetAddr);
   }
