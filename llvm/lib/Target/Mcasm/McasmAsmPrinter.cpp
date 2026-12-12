@@ -32,6 +32,7 @@
 #include "McasmTargetObjectFile.h"
 #include "TargetInfo/McasmTargetInfo.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/CodeGen/MachineConstantPool.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineInstr.h"
@@ -567,6 +568,7 @@ McasmAsmPrinter::McasmAsmPrinter(TargetMachine &TM,
 void McasmAsmPrinter::emitStartOfAsmFile(Module &M) {
   MCASM_DEBUG_LOG("DEBUG: McasmAsmPrinter::emitStartOfAsmFile called\n");
   InlineAsmHelpers.clear();
+  AndHelpers.clear();
   InlineAsmHelperIndexByKey.clear();
   InlineAsmCounter.clear();
   RuntimeStaticInits.clear();
@@ -688,7 +690,58 @@ void McasmAsmPrinter::emitStartOfAsmFile(Module &M) {
   MCASM_DEBUG_LOG("DEBUG: McasmAsmPrinter::emitStartOfAsmFile completed\n");
 }
 
+// Each requested digit pattern gets one leaf routine, including when the
+// program includes separately compiled library bundles. Its private calling
+// convention is fully described by LOOKUP_AND. No VM stack frame is needed.
+static void emitAndHelper(MCStreamer &Out, unsigned Digits) {
+  std::string Name = "__mcasm_and_" + utostr(Digits);
+  Out.emitRawText("");
+  Out.emitRawText("#ifndef " + Name + "_defined");
+  Out.emitRawText("#define " + Name + "_defined 1");
+  Out.emitRawText(Name + ":");
+  Out.emitRawText("\tmov\tt6, 16");
+
+  // t4/t5 hold running quotients. Scoreboard floor division and remainder
+  // extract unsigned base-16 digits even for negative words.
+  unsigned Prev = 0;
+  bool First = true;
+  while (Digits) {
+    unsigned Shift = llvm::countr_zero(Digits) * 4;
+    Digits &= Digits - 1;
+    if (Shift != Prev) {
+      std::string Scale =
+          Shift - Prev == 4 ? "t6" : utostr(1u << (Shift - Prev));
+      Out.emitRawText("\tdiv\tt4, " + Scale);
+      Out.emitRawText("\tdiv\tt5, " + Scale);
+    }
+    Prev = Shift;
+    // The VM's immutable 16x16 table takes the index X * 16 + Y.
+    Out.emitRawText("\tmov\trax, t4");
+    Out.emitRawText("\trem\trax, t6");
+    Out.emitRawText("\tmul\trax, t6");
+    Out.emitRawText("\tmov\tt3, t5");
+    Out.emitRawText("\trem\tt3, t6");
+    Out.emitRawText("\tadd\trax, t3");
+    Out.emitRawText("\tinline execute store result storage std:vm bitand.idx "
+                    "int 1 run scoreboard players get rax vm_regs");
+    Out.emitRawText("\tinline function std:_internal/bit_and_nibble "
+                    "with storage std:vm bitand");
+    if (Shift)
+      Out.emitRawText("\tmul\trax, " + utostr(1u << Shift));
+    // Keep the last sum in the return register.
+    if (Digits)
+      Out.emitRawText(First ? "\tmov\tt7, rax" : "\tadd\tt7, rax");
+    else if (!First)
+      Out.emitRawText("\tadd\trax, t7");
+    First = false;
+  }
+  Out.emitRawText("\tret");
+  Out.emitRawText("#endif");
+}
+
 void McasmAsmPrinter::emitEndOfAsmFile(Module &M) {
+  for (unsigned Digits : AndHelpers)
+    emitAndHelper(*OutStreamer, Digits);
   for (const InlineAsmHelperRecord &R : InlineAsmHelpers) {
     OutStreamer->emitRawText("");
     OutStreamer->emitRawText((Twine("export ") + R.Label + ":").str());
@@ -947,6 +1000,29 @@ void McasmAsmPrinter::emitFunctionEntryLabel() {
 
 void McasmAsmPrinter::emitInstruction(const MachineInstr *MI) {
   MCASM_DEBUG_LOG("DEBUG: McasmAsmPrinter::emitInstruction called, Opcode=%u\n", MI->getOpcode());
+
+  if (MI->getOpcode() == Mcasm::LOOKUP_AND) {
+    Register Dst = MI->getOperand(0).getReg();
+    Register X = MI->getOperand(1).getReg(), Y = MI->getOperand(2).getReg();
+    unsigned Digits = MI->getOperand(3).getImm();
+    assert(Digits && Digits < 256 && "invalid AND digit mask");
+    AndHelpers.insert(Digits);
+    // Inputs may overlap the clobbers. AND commutes, so never overwrite
+    // a live second argument while setting up the first one.
+    if (Y == Mcasm::t4)
+      std::swap(X, Y);
+    auto Copy = [&](Register To, Register From) {
+      if (To != From)
+        OutStreamer->emitRawText(Twine("\tmov\t") +
+                                 McasmInstPrinter::getRegisterName(To) + ", " +
+                                 McasmInstPrinter::getRegisterName(From));
+    };
+    Copy(Mcasm::t4, X);
+    Copy(Mcasm::t5, Y);
+    OutStreamer->emitRawText("\tcall\t__mcasm_and_" + utostr(Digits));
+    Copy(Dst, Mcasm::rax);
+    return;
+  }
 
   // MC scratch-string command carrier: emit the folded `set value` command text
   // verbatim. Its single ExternalSymbol operand holds one or more '\n'-separated

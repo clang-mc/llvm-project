@@ -138,6 +138,9 @@ McasmTargetLowering::McasmTargetLowering(const McasmTargetMachine &TM,
 
   // Use known bits before legalization hides the inputs behind target nodes.
   setTargetDAGCombine(ISD::AND);
+  setTargetDAGCombine(ISD::SRL);
+  setTargetDAGCombine(ISD::SRA);
+  setTargetDAGCombine(ISD::SHL);
   setTargetDAGCombine(ISD::OR);
   setTargetDAGCombine(ISD::XOR);
   setTargetDAGCombine(ISD::SDIV);
@@ -1008,6 +1011,8 @@ const char *McasmTargetLowering::getTargetNodeName(unsigned Opcode) const {
   case McasmISD::Wrapper:         return "McasmISD::Wrapper";
   case McasmISD::WrapperPIC:      return "McasmISD::WrapperPIC";
   case McasmISD::FunctionWrapper: return "McasmISD::FunctionWrapper";
+  case McasmISD::LOOKUP_AND:
+    return "McasmISD::LOOKUP_AND";
   case McasmISD::FLOOR_DIV:
     return "McasmISD::FLOOR_DIV";
   case McasmISD::FLOOR_REM:
@@ -1296,8 +1301,7 @@ SDValue McasmTargetLowering::LowerOperation(SDValue Op, SelectionDAG &DAG) const
   case ISD::INTRINSIC_VOID:
     return lowerINTRINSIC_VOID(Op, DAG);
 
-  // Use arithmetic for shifts and simple masks, with runtime calls for
-  // the remaining full-width bitwise operations.
+  // Prefer scoreboard arithmetic and shared digit lookups at speed levels.
   case ISD::AND:
     if (Op.getValueType() == MVT::i32) {
       if (SDValue V = lowerI32AndOrXor(Op, DAG))
@@ -2315,11 +2319,40 @@ SDValue McasmTargetLowering::lowerI32Shift(SDValue Op, SelectionDAG &DAG) const 
   }
 }
 
-// Native lowering for i32 AND/OR/XOR with a constant operand.  Returns
-// SDValue() when there is no constant operand or the constant mask is too
-// fragmented, so the caller falls back to the __bit_* libcalls.
-//   (X | C) = X + C - (X & C)
-//   (X ^ C) = X + C - 2*(X & C)
+// A floor division by a positive power of two is an arithmetic shift.
+// Preserve replicated sign bits across legalization, including the pair of
+// divisions needed for an i32 sign mask.
+unsigned McasmTargetLowering::ComputeNumSignBitsForTargetNode(
+    SDValue Op, const APInt &DemandedElts, const SelectionDAG &DAG,
+    unsigned Depth) const {
+  if (Op.getOpcode() == McasmISD::FLOOR_DIV && Op.getValueType() == MVT::i32) {
+    auto *C = dyn_cast<ConstantSDNode>(Op.getOperand(1));
+    if (C && C->getAPIntValue().isStrictlyPositive() &&
+        C->getAPIntValue().isPowerOf2())
+      return std::min(32u, DAG.ComputeNumSignBits(Op.getOperand(0), Depth + 1) +
+                               C->getAPIntValue().logBase2());
+  }
+  return TargetLowering::ComputeNumSignBitsForTargetNode(Op, DemandedElts, DAG,
+                                                         Depth);
+}
+
+// Keep the intersection visible to CSE, but postpone expansion until
+// after register allocation. Scheduling the individual digits of several
+// independent intersections together creates long, overlapping live ranges.
+static SDValue buildLookupAnd(SelectionDAG &DAG, const SDLoc &DL, SDValue X,
+                              SDValue Y, uint32_t Mask = UINT32_MAX) {
+  KnownBits A = DAG.computeKnownBits(X), B = DAG.computeKnownBits(Y);
+  Mask &= (~(A.Zero | B.Zero)).getZExtValue();
+  if (!Mask)
+    return DAG.getConstant(0, DL, MVT::i32);
+  SDValue D = DAG.getTargetConstant(getMcasmAndDigits(Mask), DL, MVT::i32);
+  // Commuted inputs can arise when combining AND with OR or XOR.
+  if (SDNode *Other = DAG.getNodeIfExists(McasmISD::LOOKUP_AND,
+                                          DAG.getVTList(MVT::i32), {Y, X, D}))
+    return SDValue(Other, 0);
+  return DAG.getNode(McasmISD::LOOKUP_AND, DL, MVT::i32, X, Y, D);
+}
+
 SDValue McasmTargetLowering::lowerI32AndOrXor(SDValue Op,
                                               SelectionDAG &DAG) const {
   SDLoc DL(Op);
@@ -2333,55 +2366,171 @@ SDValue McasmTargetLowering::lowerI32AndOrXor(SDValue Op,
 
   SDValue LHS = Op.getOperand(0);
   SDValue RHS = Op.getOperand(1);
-  auto *C = dyn_cast<ConstantSDNode>(RHS);
-  if (!C) {
+  if (isa<ConstantSDNode>(LHS))
     std::swap(LHS, RHS);
-    C = dyn_cast<ConstantSDNode>(RHS);
+  SDValue Common;
+  if (auto *C = dyn_cast<ConstantSDNode>(RHS)) {
+    uint32_t CV = C->getZExtValue();
+    if (Opc == ISD::XOR && CV == 0x80000000u)
+      return DAG.getNode(ISD::ADD, DL, VT, LHS, RHS);
+    if (Opc == ISD::XOR && CV == UINT32_MAX)
+      return DAG.getNode(ISD::SUB, DL, VT, DAG.getConstant(-1, DL, VT), LHS);
+
+    // Restrict the run decomposition to bits that can actually be set.
+    KnownBits KnownX = DAG.computeKnownBits(LHS);
+    Common =
+        buildNativeAndConst(DAG, DL, LHS, CV & ~KnownX.Zero.getZExtValue());
   }
-  if (!C)
-    return SDValue(); // variable-variable -> libcall
+  if (!Common) {
+    if (!useMcasmLookup(DAG.getMachineFunction().getFunction(),
+                        DAG.getOptLevel()))
+      return SDValue();
+    // SETCC_DIA produces exactly zero or one. The product is the AND.
+    if (LHS.getOpcode() == McasmISD::SETCC_DIA &&
+        RHS.getOpcode() == McasmISD::SETCC_DIA)
+      Common = DAG.getNode(ISD::MUL, DL, VT, LHS, RHS);
+    // An all-zero or all-one word selects zero or the other operand.
+    else if (DAG.ComputeNumSignBits(LHS) == 32 ||
+             DAG.ComputeNumSignBits(RHS) == 32)
+      Common = DAG.getNode(ISD::SUB, DL, VT, DAG.getConstant(0, DL, VT),
+                           DAG.getNode(ISD::MUL, DL, VT, LHS, RHS));
+    else
+      Common = buildLookupAnd(DAG, DL, LHS, RHS);
+  }
 
-  uint32_t CV = (uint32_t)C->getZExtValue();
-
-  // Toggling the sign bit is addition modulo 2^32.
-  if (Opc == ISD::XOR && CV == 0x80000000u)
-    return DAG.getNode(ISD::ADD, DL, VT, LHS, RHS);
-
-  // ~X : XOR with all-ones -> -1 - X (matches __bit_not, two instructions).
-  if (Opc == ISD::XOR && CV == 0xFFFFFFFFu)
-    return DAG.getNode(ISD::SUB, DL, VT, DAG.getConstant(-1, DL, VT), LHS);
-
-  // Reduce the mask to the bits that can actually be set in X: any mask bit
-  // where X is known-zero contributes 0 to (X & C) and needs no arithmetic.
-  // This both shrinks the segment count (helping the profitability threshold)
-  // and collapses (X & C) to 0 when C only covers known-zero bits, turning a
-  // disjoint OR/XOR into a plain ADD.
-  KnownBits KnownX = DAG.computeKnownBits(LHS);
-  uint32_t Ceff = CV & ~(uint32_t)KnownX.Zero.getZExtValue();
-
-  SDValue And = buildNativeAndConst(DAG, DL, LHS, Ceff);
-  if (!And)
-    return SDValue(); // too fragmented -> libcall
-
+  // X | Y = X + Y - (X & Y), X ^ Y = X + Y - 2 * (X & Y) modulo 2^32.
   if (Opc == ISD::AND)
-    return And;
+    return Common;
+  if (Opc == ISD::XOR)
+    Common = DAG.getNode(ISD::ADD, DL, VT, Common, Common);
+  return DAG.getNode(ISD::SUB, DL, VT, DAG.getNode(ISD::ADD, DL, VT, LHS, RHS),
+                     Common);
+}
 
-  SDValue XC = DAG.getNode(ISD::ADD, DL, VT, LHS, DAG.getConstant(CV, DL, VT));
-  if (Opc == ISD::OR)
-    return DAG.getNode(ISD::SUB, DL, VT, XC, And); // X + C - (X & Ceff)
+// A single consumer may observe only the sign or whether a value is zero.
+// Match after type legalization too: i64 equality becomes a zero test of
+// (LoX ^ LoY) | (HiX ^ HiY), and sign tests use just the upper word.
+static SDValue combineBitTest(SDNode *N, SelectionDAG &DAG) {
+  if (!N->hasOneUse() || isa<ConstantSDNode>(N->getOperand(1)))
+    return SDValue();
 
-  // XOR: X + C - 2*(X & Ceff)
-  SDValue TwoAnd = DAG.getNode(ISD::ADD, DL, VT, And, And);
-  return DAG.getNode(ISD::SUB, DL, VT, XC, TwoAnd);
+  SDNode *U = *N->user_begin();
+  SDLoc DL(N);
+  MVT VT = MVT::i32;
+  SDValue L = N->getOperand(0), R = N->getOperand(1);
+  unsigned Op = N->getOpcode();
+  if (U->getOpcode() == ISD::SRL || U->getOpcode() == ISD::SRA) {
+    auto *C = dyn_cast<ConstantSDNode>(U->getOperand(1));
+    if (!C || C->getAPIntValue() != 31 || U->getFlags().hasExact())
+      return SDValue();
+  } else {
+    bool Branch = U->getOpcode() == ISD::BR_CC;
+    if (!Branch && U->getOpcode() != ISD::SETCC &&
+        U->getOpcode() != McasmISD::SETCC_DIA)
+      return SDValue();
+    auto *C = dyn_cast<ConstantSDNode>(U->getOperand(Branch ? 3 : 1));
+    if (!C)
+      return SDValue();
+    auto CC = cast<CondCodeSDNode>(U->getOperand(Branch ? 1 : 2))->get();
+    if (Op == ISD::OR && C->isZero() &&
+        (CC == ISD::SETEQ || CC == ISD::SETNE)) {
+      // Add two 0/1 flags: adding the original words could wrap to zero.
+      auto Nonzero = [&](SDValue V) {
+        bool Diff = V.getOpcode() == ISD::XOR && V.hasOneUse();
+        return DAG.getNode(McasmISD::SETCC_DIA, DL, VT,
+                           Diff ? V.getOperand(0) : V,
+                           Diff ? V.getOperand(1) : DAG.getConstant(0, DL, VT),
+                           DAG.getCondCode(ISD::SETNE));
+      };
+      return DAG.getNode(ISD::ADD, DL, VT, Nonzero(L), Nonzero(R));
+    }
+    if (!(CC == ISD::SETLT && C->isZero()) &&
+        !(CC == ISD::SETGT && C->isAllOnes()))
+      return SDValue();
+  }
+  // Only the sign bit survives. Keep the comparison's polarity intact.
+  auto Sign = [&](SDValue V) {
+    return buildNativeSrlSra(DAG, DL, V, 31, true);
+  };
+  if (Op == ISD::AND)
+    return DAG.getNode(ISD::MUL, DL, VT,
+                       buildNativeSrlSra(DAG, DL, L, 31, false), R);
+  if (Op == ISD::OR)
+    return DAG.getNode(ISD::ADD, DL, VT, Sign(L), Sign(R));
+  return DAG.getNode(ISD::ADD, DL, VT, buildNativeShl(DAG, DL, Sign(L), 31), R);
+}
+
+static SDValue combineMaskedBits(SDNode *N, SelectionDAG &DAG) {
+  SDValue L = N->getOperand(0), R = N->getOperand(1);
+  if (!L.hasOneUse() || !isa<ConstantSDNode>(R))
+    return SDValue();
+  // Integer promotion often leaves a logical operation followed by & 1.
+  // Only the low bit of each operand matters, even if its upper bits
+  // are unspecified. No table lookup is necessary for boolean algebra.
+  if (N->getOpcode() == ISD::AND && isOneConstant(R) &&
+      (L.getOpcode() == ISD::AND || L.getOpcode() == ISD::OR ||
+       L.getOpcode() == ISD::XOR)) {
+    SDLoc DL(N);
+    SDValue X = L.getOperand(0), Y = L.getOperand(1);
+    if (L.getOpcode() == ISD::XOR)
+      return floorPow2(DAG, DL, DAG.getNode(ISD::ADD, DL, MVT::i32, X, Y), 1,
+                       true);
+    X = floorPow2(DAG, DL, X, 1, true);
+    Y = floorPow2(DAG, DL, Y, 1, true);
+    SDValue Product = DAG.getNode(ISD::MUL, DL, MVT::i32, X, Y);
+    if (L.getOpcode() == ISD::AND)
+      return Product;
+    return DAG.getNode(ISD::SUB, DL, MVT::i32,
+                       DAG.getNode(ISD::ADD, DL, MVT::i32, X, Y), Product);
+  }
+
+  // Restrict the lookup to the digits observed by a single consumer.
+  // Retain the consumer to handle partial digits and sign extension.
+  if (L.getOpcode() == ISD::AND && !isa<ConstantSDNode>(L.getOperand(1))) {
+    uint64_t C = cast<ConstantSDNode>(R)->getAPIntValue().getLimitedValue();
+    uint32_t Mask = UINT32_MAX;
+    if (N->getOpcode() == ISD::AND)
+      Mask = C;
+    else if (C < 32 && N->getOpcode() == ISD::SHL)
+      Mask >>= C;
+    else if (C < 31 &&
+             (N->getOpcode() == ISD::SRL || N->getOpcode() == ISD::SRA))
+      Mask <<= C;
+    unsigned Digits = getMcasmAndDigits(Mask);
+    if (Digits != 0xff) {
+      SDValue V =
+          buildLookupAnd(DAG, SDLoc(L), L.getOperand(0), L.getOperand(1), Mask);
+      // A complete digit mask is already enforced by the helper.
+      if (N->getOpcode() == ISD::AND &&
+          llvm::popcount(Mask) == 4 * llvm::popcount(Digits))
+        return V;
+      return DAG.getNode(N->getOpcode(), SDLoc(N), MVT::i32, V, R);
+    }
+  }
+  return SDValue();
 }
 
 SDValue McasmTargetLowering::PerformDAGCombine(SDNode *N,
                                                DAGCombinerInfo &DCI) const {
-  if (N->getValueType(0) != MVT::i32)
+  // The combiner also visits target nodes such as unary address wrappers.
+  // Only the registered binary ISD operations have the operand layout below.
+  if (N->getOpcode() >= ISD::BUILTIN_OP_END || N->getNumOperands() != 2 ||
+      N->getValueType(0) != MVT::i32)
     return SDValue();
 
   SelectionDAG &DAG = DCI.DAG;
   SDValue L = N->getOperand(0), R = N->getOperand(1);
+  bool EnableLookup =
+      useMcasmLookup(DAG.getMachineFunction().getFunction(), DAG.getOptLevel());
+  if (EnableLookup) {
+    if (N->getOpcode() == ISD::AND || N->getOpcode() == ISD::OR ||
+        N->getOpcode() == ISD::XOR)
+      if (SDValue V = combineBitTest(N, DAG))
+        return V;
+    if (SDValue V = combineMaskedBits(N, DAG))
+      return V;
+  }
+
   switch (N->getOpcode()) {
   case ISD::AND: {
     // (X >> N) & (2^W - 1) only observes the low W quotient bits.
@@ -2424,6 +2573,12 @@ SDValue McasmTargetLowering::PerformDAGCombine(SDNode *N,
     if ((N->getOpcode() == ISD::OR && N->getFlags().hasDisjoint()) ||
         DAG.haveNoCommonBitsSet(L, R))
       return DAG.getNode(ISD::ADD, SDLoc(N), MVT::i32, L, R);
+    // A shift can expose a narrow overlap that disappears when legalized
+    // to scoreboard arithmetic. Capture that information while available.
+    if (EnableLookup && !isa<ConstantSDNode>(L) && !isa<ConstantSDNode>(R) &&
+        (L.getOpcode() == ISD::SRL || L.getOpcode() == ISD::SHL ||
+         R.getOpcode() == ISD::SRL || R.getOpcode() == ISD::SHL))
+      return lowerI32AndOrXor(SDValue(N, 0), DAG);
     break;
   }
   return SDValue();

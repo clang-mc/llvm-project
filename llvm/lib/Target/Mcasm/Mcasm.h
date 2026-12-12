@@ -19,6 +19,7 @@
 #include "llvm/IR/PassManager.h"
 #include "llvm/PassInfo.h"
 #include "llvm/Support/CodeGen.h"
+#include "llvm/Support/MathExtras.h"
 #include "llvm/Target/TargetMachine.h"
 #include <cstdint>
 
@@ -40,15 +41,31 @@ FunctionPass *createMcasmISelDag(McasmTargetMachine &TM, CodeGenOptLevel OptLeve
 /// This pass initializes a global base register for PIC on x86-32.
 FunctionPass *createMcasmGlobalBaseRegPass();
 
-// Beyond a byte of overlap the inline sequence approaches the cost of a
-// shared bitwise runtime helper.
-constexpr unsigned McasmMaxInlineBits = 8;
+/// Keep the runtime calls at low optimization levels and for size.
+bool useMcasmLookup(const Function &F, CodeGenOptLevel OptLevel);
+
+/// One bit per potentially nonzero base-16 digit, low digit first.
+inline unsigned getMcasmAndDigits(uint32_t Mask) {
+  unsigned Digits = 0;
+  for (unsigned I = 0; I != 8; ++I)
+    if (Mask & (15u << (4 * I)))
+      Digits |= 1u << I;
+  return Digits;
+}
+
+/// An isolated bit costs about half a digit lookup. Avoid expanding dense
+/// overlaps into separate bit extractions even for byte-sized operands.
+inline bool useMcasmBitProducts(uint32_t Mask, bool EnableLookup) {
+  unsigned Bits = llvm::popcount(Mask);
+  return Bits <= 8 && (!EnableLookup ||
+                       Bits <= 2u * llvm::popcount(getMcasmAndDigits(Mask)));
+}
 
 /// Return a conservative mask of bits that both i32 operands can set.
 uint32_t getMcasmBitOverlap(const BinaryOperator &BO);
 
-/// Lower i32 bit operations to software helper calls (bit_calc defaults).
-Pass *createMcasmLowerBitOpsPass();
+/// Simplify bitwise operations before SelectionDAG legalization.
+Pass *createMcasmLowerBitOpsPass(CodeGenOptLevel OptLevel);
 
 /// Strip inline asm register inputs that the asm template never references,
 /// removing the spurious value materialization before register allocation.

@@ -70,6 +70,9 @@ enum NodeType : unsigned {
   FLOOR_DIV,
   FLOOR_REM,
 
+  // Bitwise intersection with a mask of active base-16 digits.
+  LOOKUP_AND,
+
   /// SETCC_DIA: (lhs, rhs, cc) → 0 or 1 via conditional-jump diamond.
   /// Lowered by EmitInstrWithCustomInserter to SETCC32rri pseudo.
   SETCC_DIA
@@ -90,6 +93,10 @@ public:
   bool isIntDivCheap(EVT VT, AttributeList) const override {
     return VT == MVT::i32;
   }
+
+  unsigned ComputeNumSignBitsForTargetNode(SDValue Op, const APInt &DemandedElts,
+                                           const SelectionDAG &DAG,
+                                           unsigned Depth) const override;
 
   SDValue PerformDAGCombine(SDNode *N, DAGCombinerInfo &DCI) const override;
   void ReplaceNodeResults(SDNode *N, SmallVectorImpl<SDValue> &Results,

@@ -57,6 +57,14 @@ class McasmTTIImpl : public BasicTTIImplBase<McasmTTIImpl> {
 
   const McasmSubtarget *ST;
   const McasmTargetLowering *TLI;
+  bool EnableLookup;
+
+  // A shared helper has a fixed argument/result cost plus approximately
+  // fourteen scoreboard and macro commands per active base-16 digit.
+  unsigned lookupCost(uint32_t Mask) const {
+    return EnableLookup ? 6 + 14 * llvm::popcount(getMcasmAndDigits(Mask))
+                        : 200;
+  }
 
   const McasmSubtarget *getST() const { return ST; }
   const McasmTargetLowering *getTLI() const { return TLI; }
@@ -64,7 +72,8 @@ class McasmTTIImpl : public BasicTTIImplBase<McasmTTIImpl> {
 public:
   explicit McasmTTIImpl(const McasmTargetMachine *TM, const Function &F)
       : BaseT(TM, F.getDataLayout()), ST(TM->getSubtargetImpl(F)),
-        TLI(ST->getTargetLowering()) {}
+        TLI(ST->getTargetLowering()),
+        EnableLookup(useMcasmLookup(F, TM->getOptLevel())) {}
 
   // The generic TTI assumes eight vector registers. Mcasm only has
   // scalar scores, so SLP cannot amortize an expensive scalar operation
@@ -114,7 +123,7 @@ public:
                 return 1;
               uint32_t Mask = C->getZExtValue();
               if (llvm::popcount(Mask & ~(Mask << 1)) > 4)
-                return 200;
+                return lookupCost(Mask);
             }
             return 5;
           }
@@ -127,12 +136,13 @@ public:
               unsigned Bits = llvm::popcount(Common);
               if (!Bits)
                 return 1;
-              if (Bits == 1 || (Bits <= McasmMaxInlineBits &&
+              if (Bits == 1 || (useMcasmBitProducts(Common, EnableLookup) &&
                                 !BO->getFunction()->hasOptSize()))
                 return 8 * Bits;
+              return lookupCost(Common);
             }
           }
-          return 200;
+          return lookupCost(UINT32_MAX);
         case Instruction::Shl:
         case Instruction::AShr:
           return Opd2Info.isConstant() ? 1 : 32;
@@ -308,8 +318,8 @@ public:
     // Call base class to add standard IR passes
     TargetPassConfig::addIRPasses();
 
-    // Lower bit-ops to __bit_* libcalls and link runtime IR.
-    addPass(createMcasmLowerBitOpsPass());
+    // Preserve dense bit operations for digit selection at speed levels.
+    addPass(createMcasmLowerBitOpsPass(getOptLevel()));
 
     MCASM_DEBUG_LOG("DEBUG: McasmPassConfig::addIRPasses completed\n");
   }

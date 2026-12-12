@@ -55,6 +55,17 @@ def FRAMEADDR32 : I<0, Pseudo, (outs GR32:$dst),
                     (ins i32imm:$fi, i32imm:$offset),
                     "#FRAMEADDR32", []>;
 
+// LOOKUP_AND owns the running quotients, radix, accumulator, table index
+// and macro result. Only these registers are clobbered, unlike a normal call.
+def McasmLookupAnd : SDNode<"McasmISD::LOOKUP_AND",
+    SDTypeProfile<1, 3, [SDTCisVT<0, i32>, SDTCisSameAs<0, 1>,
+                        SDTCisSameAs<0, 2>, SDTCisSameAs<0, 3>]>>;
+let hasSideEffects = 0, mayLoad = 0, mayStore = 0, isCodeGenOnly = 1,
+    isPseudo = 1, Defs = [t3, t4, t5, t6, t7, rax] in
+def LOOKUP_AND : I<0, Pseudo, (outs GR32:$dst),
+    (ins GR32:$x, GR32:$y, i32imm:$digits), "# LOOKUP_AND",
+    [(set GR32:$dst, (McasmLookupAnd GR32:$x, GR32:$y, timm:$digits))]>;
+
 // MC scratch-string command carrier. Materialized directly (getMachineNode) by
 // McasmTargetLowering::lowerINTRINSIC_VOID for a constant-folded
 // int_mcasm_str_begin/append: the single operand is an ExternalSymbol holding

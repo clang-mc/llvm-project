@@ -193,13 +193,15 @@ define i32 @edge_field(i32 %x) {
   ret i32 %r
 }
 
-; CHECK-LABEL: byte_and:
+; Dense byte masks are covered by bitwise-lookup.ll. Two isolated bits
+; still use small products without a call.
+; CHECK-LABEL: sparse_and:
 ; CHECK: rem {{.*}}, 2
 ; CHECK: mul
 ; CHECK: add
-define i32 @byte_and(i32 %x, i32 %y) {
-  %byte = and i32 %x, 255
-  %r = and i32 %byte, %y
+define i32 @sparse_and(i32 %x, i32 %y) {
+  %sparse = and i32 %x, 257
+  %r = and i32 %sparse, %y
   ret i32 %r
 }
 

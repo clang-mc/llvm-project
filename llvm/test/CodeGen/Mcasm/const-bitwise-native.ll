@@ -1,5 +1,5 @@
 ; RUN: llc -mtriple=mcasm -o - %s | FileCheck %s
-; RUN: opt -passes="print<cost-model>" -disable-output %s 2>&1 | FileCheck %s --check-prefix=COST
+; RUN: opt -codegen-opt-level=2 -passes="print<cost-model>" -disable-output %s 2>&1 | FileCheck %s --check-prefix=COST
 ;
 ; Constant-operand bitwise ops must lower to native mul/div/add/sub instead of
 ; __bit_* software libcalls. Variable shifts use a split power-of-two scale.
@@ -81,10 +81,10 @@ define i32 @shl_var(i32 %x, i32 %n) {
   ret i32 %r
 }
 
-; A variable-variable AND keeps using the software libcall.
-; COST: cost of 200 for instruction: {{.*}}and i32 %x, %y
+; A full-width AND uses all eight table digits.
+; COST: cost of 118 for instruction: {{.*}}and i32 %x, %y
 ; CHECK-LABEL: and_var:
-; CHECK: call __bit_and
+; CHECK: call __mcasm_and_255
 define i32 @and_var(i32 %x, i32 %y) {
   %r = and i32 %x, %y
   ret i32 %r
