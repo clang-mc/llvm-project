@@ -16,6 +16,7 @@
 #include "clang/Basic/TargetInfo.h"
 #include "clang/Basic/TargetOptions.h"
 #include "llvm/Support/Compiler.h"
+#include "llvm/TargetParser/McasmABI.h"
 #include "llvm/TargetParser/Triple.h"
 
 namespace clang {
@@ -37,7 +38,7 @@ public:
     // little-endian object layout, so compiler-rt and system headers must see
     // little-endian predefined macros as well.
     BigEndian = false;
-    resetDataLayout("e-p:32:32-i8:8:8-i16:16:16-i32:32:32-i64:32-f32:32-f64:32-a:0:32-n32");
+    resetDataLayout(llvm::McasmABI::DataLayout);
 
     // Mcasm uses 8 parameter registers (r0-r7)
     RegParmMax = 8;
@@ -46,7 +47,7 @@ public:
     // characters rather than asm-variant delimiters.
     NoAsmVariants = true;
 
-    // All types are 32-bit aligned in mcasm
+    // Allocate each global at the start of a VM slot.
     MinGlobalAlign = 32;
 
     // Mcasm only supports 32-bit memory operations in hardware, but the C ABI

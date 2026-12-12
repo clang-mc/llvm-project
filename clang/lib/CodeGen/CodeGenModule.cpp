@@ -62,6 +62,7 @@
 #include "llvm/ProfileData/InstrProfReader.h"
 #include "llvm/ProfileData/SampleProf.h"
 #include "llvm/Support/ARMBuildAttributes.h"
+#include "llvm/TargetParser/McasmABI.h"
 #include "llvm/Support/CRC.h"
 #include "llvm/Support/CodeGen.h"
 #include "llvm/Support/CommandLine.h"
@@ -1481,6 +1482,9 @@ void CodeGenModule::Release() {
     getModule().addModuleFlag(llvm::Module::Warning, "import-call-optimization",
                               1);
 
+  if (T.getArch() == llvm::Triple::mcasm)
+    getModule().addModuleFlag(llvm::Module::Error, llvm::McasmABI::ModuleFlag,
+                              llvm::McasmABI::Version);
   if (T.getArch() == llvm::Triple::mcasm && !CodeGenOpts.McasmNoStdLibInclude)
     getModule().addModuleFlag(llvm::Module::Override, "mcasm-libc-include", 1);
   if (T.getArch() == llvm::Triple::mcasm && !CodeGenOpts.McasmNoLibmcInclude)

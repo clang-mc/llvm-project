@@ -8,6 +8,7 @@
 
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/CommandLine.h"
+#include "llvm/TargetParser/McasmABI.h"
 #include "llvm/TargetParser/ARMTargetParser.h"
 #include "llvm/TargetParser/Triple.h"
 #include <cstring>
@@ -543,6 +544,8 @@ static std::string computeVEDataLayout(const Triple &T) {
 
 std::string Triple::computeDataLayout(StringRef ABIName) const {
   switch (getArch()) {
+  case Triple::mcasm:
+    return McasmABI::DataLayout;
   case Triple::arm:
   case Triple::armeb:
   case Triple::thumb:
