@@ -25,13 +25,11 @@ entry:
   ret i32 %sum
 }
 
-; CHECK-LABEL: _start:
-; CHECK-NEXT: // %bb.0:
-; CHECK-NEXT: mov	r0, table
-; CHECK-NEXT: movd	[r0], inc
-; CHECK-NEXT: movd	[r0+4], dbl
-; CHECK-NEXT: mov	r0, 0
-; CHECK-NEXT: mov	r1, 0
-; CHECK-NEXT: call	main
-
-; CHECK: static table [0, 0, 0, 0, 0, 0, 0, 0]
+; CHECK-LABEL: cinit
+; CHECK-NEXT: mov r0, table
+; CHECK-NEXT: movd r1, inc
+; CHECK-NEXT: mov [r0], r1
+; CHECK-NEXT: movd r1, dbl
+; CHECK-NEXT: mov [r0+1], r1
+; CHECK-NEXT: ret
+; CHECK: static table [0, 0]

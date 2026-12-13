@@ -66,6 +66,14 @@ def LOOKUP_AND : I<0, Pseudo, (outs GR32:$dst),
     (ins GR32:$x, GR32:$y, i32imm:$digits), "# LOOKUP_AND",
     [(set GR32:$dst, (McasmLookupAnd GR32:$x, GR32:$y, timm:$digits))]>;
 
+// The one-digit macro reads a packed index and writes only rax.
+def McasmLookupNibble : SDNode<"McasmISD::LOOKUP_NIBBLE",
+    SDTypeProfile<1, 1, [SDTCisVT<0, i32>, SDTCisSameAs<0, 1>]>>;
+let hasSideEffects = 0, mayLoad = 0, mayStore = 0, isCodeGenOnly = 1,
+    isPseudo = 1, Defs = [rax] in
+def LOOKUP_NIBBLE : I<0, Pseudo, (outs GR32:$dst), (ins GR32:$index),
+    "# LOOKUP_NIBBLE", [(set GR32:$dst, (McasmLookupNibble GR32:$index))]>;
+
 // MC scratch-string command carrier. Materialized directly (getMachineNode) by
 // McasmTargetLowering::lowerINTRINSIC_VOID for a constant-folded
 // int_mcasm_str_begin/append: the single operand is an ExternalSymbol holding

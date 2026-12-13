@@ -16,6 +16,7 @@
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/IR/PassManager.h"
 #include "llvm/Support/Error.h"
+#include "llvm/TargetParser/McasmABI.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/CodeGen/GlobalISel/CallLowering.h"
 #include "llvm/CodeGen/GlobalISel/InstructionSelector.h"
@@ -57,13 +58,15 @@ class McasmTTIImpl : public BasicTTIImplBase<McasmTTIImpl> {
 
   const McasmSubtarget *ST;
   const McasmTargetLowering *TLI;
-  bool EnableLookup;
+  bool Specialize;
 
   // A shared helper has a fixed argument/result cost plus approximately
   // fourteen scoreboard and macro commands per active base-16 digit.
   unsigned lookupCost(uint32_t Mask) const {
-    return EnableLookup ? 6 + 14 * llvm::popcount(getMcasmAndDigits(Mask))
-                        : 200;
+    unsigned Digits = Specialize ? llvm::popcount(getMcasmAndDigits(Mask)) : 8;
+    if (Digits == 1)
+      return (Mask & 15) ? 12 : 18;
+    return 6 + 14 * Digits;
   }
 
   const McasmSubtarget *getST() const { return ST; }
@@ -73,7 +76,7 @@ public:
   explicit McasmTTIImpl(const McasmTargetMachine *TM, const Function &F)
       : BaseT(TM, F.getDataLayout()), ST(TM->getSubtargetImpl(F)),
         TLI(ST->getTargetLowering()),
-        EnableLookup(useMcasmLookup(F, TM->getOptLevel())) {}
+        Specialize(specializeMcasmLookups(F, TM->getOptLevel())) {}
 
   // The generic TTI assumes eight vector registers. Mcasm only has
   // scalar scores, so SLP cannot amortize an expensive scalar operation
@@ -136,7 +139,7 @@ public:
               unsigned Bits = llvm::popcount(Common);
               if (!Bits)
                 return 1;
-              if (Bits == 1 || (useMcasmBitProducts(Common, EnableLookup) &&
+              if (Bits == 1 || (useMcasmBitProducts(Common, Specialize) &&
                                 !BO->getFunction()->hasOptSize()))
                 return 8 * Bits;
               return lookupCost(Common);
@@ -189,7 +192,7 @@ McasmTargetMachine::McasmTargetMachine(const Target &T, const Triple &TT,
                                        std::optional<CodeModel::Model> CM,
                                        CodeGenOptLevel OL, bool JIT)
     : CodeGenTargetMachineImpl(T,
-                               "e-p:32:32-i8:8:8-i16:16:16-i32:32:32-i64:32-f32:32-f64:32-a:0:32-n32",
+                               llvm::McasmABI::DataLayout,
                                TT, CPU, FS, Options,
                                RM.value_or(Reloc::Static),
                                CM.value_or(CodeModel::Small), OL),

@@ -35,8 +35,7 @@ public:
   void emitEpilogue(MachineFunction &MF, MachineBasicBlock &MBB) const override;
 
   /// Get frame index reference for accessing stack objects.
-  /// CRITICAL: This function converts BYTE offsets from FrameInfo to
-  /// mcasm UNITS (divide by 4) when returning references.
+  /// Keep offsets in bytes until final instruction selection or FI elimination.
   StackOffset getFrameIndexReference(const MachineFunction &MF, int FI,
                                      Register &FrameReg) const override;
 

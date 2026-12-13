@@ -43,6 +43,10 @@ fail:
 attributes #0 = { noinline nounwind optnone }
 
 ; CHECK-LABEL: main:
-; CHECK:      add r0, 4
+; CHECK:      mul r0, 4
+; CHECK-NEXT: add r0, 8
+; CHECK:      mov [rsp+2], 0
+; CHECK:      mul r0, 4
+; CHECK-NEXT: add r0, 4
 ; CHECK-NEXT: call touch
 ; CHECK:      ret

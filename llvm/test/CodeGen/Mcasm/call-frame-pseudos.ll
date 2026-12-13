@@ -40,18 +40,18 @@ entry:
 }
 
 ; CHECK-LABEL: main:
-; CHECK: mov{{.*}} str
+; CHECK: mov{{.*}} __mcasm_data_2e737472
 ; CHECK: call{{.*}} printf
 ; CHECK-NOT: sub rsp
 
 ; CHECK-LABEL: main_fmt_str:
-; CHECK: mov r0, fmt_s
-; CHECK: mov r1, hello
+; CHECK: mov r0, __mcasm_data_2e666d745f73
+; CHECK: mov r1, __mcasm_data_2e68656c6c6f
 ; CHECK: call{{.*}} printf
 ; CHECK-NOT: sub rsp
 
 ; CHECK-LABEL: main_fmt_int:
-; CHECK: mov r0, fmt_d
+; CHECK: mov r0, __mcasm_data_2e666d745f64
 ; CHECK: mov r1, 1
 ; CHECK: call{{.*}} printf
 ; CHECK-NOT: sub rsp

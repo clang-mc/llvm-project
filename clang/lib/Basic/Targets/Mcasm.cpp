@@ -62,6 +62,8 @@ void McasmTargetInfo::getTargetDefines(const LangOptions &Opts,
                                        MacroBuilder &Builder) const {
   // Define __mcasm__ when building for target mcasm
   Builder.defineMacro("__mcasm__");
+  Builder.defineMacro("__MCASM_ABI_VERSION__",
+                      std::to_string(llvm::McasmABI::Version));
   Builder.defineMacro("__MCASM__");
 
   // Define architecture-specific macros

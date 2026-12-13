@@ -1,5 +1,6 @@
-; RUN: llc -mtriple=mcasm -O2 -verify-machineinstrs -o - %s | FileCheck %s
-; RUN: llc -mtriple=mcasm -O1 -verify-machineinstrs -o - %s | FileCheck %s --check-prefix=SMALL --implicit-check-not=__mcasm_and_
+; RUN: llc -mtriple=mcasm -O2 -verify-machineinstrs -o - %s | FileCheck %s --implicit-check-not=__bit_
+; RUN: llc -mtriple=mcasm -O1 -verify-machineinstrs -o - %s | FileCheck %s --check-prefix=SMALL --implicit-check-not=__bit_
+; RUN: llc -mtriple=mcasm -O0 -verify-machineinstrs -o - %s | FileCheck %s --check-prefix=SMALL --implicit-check-not=__bit_
 ; RUN: opt -codegen-opt-level=2 -passes="print<cost-model>" -disable-output %s 2>&1 | FileCheck %s --check-prefix=COST
 
 target datalayout = "e-p:32:32-i8:8:8-i16:16:16-i32:32:32-i64:32-f32:32-f64:32-a:0:32-n32"
@@ -14,9 +15,7 @@ target triple = "mcasm"
 ; CHECK-NOT: rsp
 ; CHECK: ret
 ; SMALL-LABEL: shared:
-; SMALL-DAG: call __bit_and
-; SMALL-DAG: call __bit_or
-; SMALL-DAG: call __bit_xor
+; SMALL: call __mcasm_and_255
 define i32 @shared(i32 %x, i32 %y) {
   %a = and i32 %x, %y
   %o = or i32 %y, %x
@@ -25,6 +24,42 @@ define i32 @shared(i32 %x, i32 %y) {
   %n = mul i32 %o, 11
   %s = add i32 %m, %n
   %r = add i32 %s, %d
+  ret i32 %r
+}
+
+; A single nibble uses just the macro with a packed index. Keep the mask
+; on a partially observed digit, and scale a high digit back into place.
+; CHECK-LABEL: nibble:
+; CHECK-NOT: call
+; CHECK-COUNT-2: rem {{.*}}, 16
+; CHECK: inline execute store result storage std:vm bitand.idx
+; CHECK-NEXT: inline function std:_internal/bit_and_nibble
+; CHECK-NOT: call
+; CHECK: ret
+define i32 @nibble(i32 %x, i32 %y) {
+  %v = and i32 %x, %y
+  %r = and i32 %v, 15
+  ret i32 %r
+}
+
+; CHECK-LABEL: two_bits:
+; CHECK: inline function std:_internal/bit_and_nibble
+; CHECK: rem {{.*}}, 4
+; CHECK: ret
+define i32 @two_bits(i32 %x, i32 %y) {
+  %v = and i32 %x, %y
+  %r = and i32 %v, 3
+  ret i32 %r
+}
+
+; CHECK-LABEL: top_digit:
+; CHECK-COUNT-2: div {{.*}}, 268435456
+; CHECK: inline function std:_internal/bit_and_nibble
+; CHECK: mul {{.*}}, 268435456
+; CHECK: ret
+define i32 @top_digit(i32 %x, i32 %y) {
+  %v = and i32 %x, %y
+  %r = and i32 %v, -268435456
   ret i32 %r
 }
 
@@ -100,9 +135,9 @@ define i32 @fragmented(i32 %x) {
   ret i32 %r
 }
 
-; COST: cost of 200 for instruction: {{.*}}xor i32 %x, %y
+; COST: cost of 118 for instruction: {{.*}}xor i32 %x, %y
 ; CHECK-LABEL: compact:
-; CHECK: call __bit_xor
+; CHECK: call __mcasm_and_255
 define i32 @compact(i32 %x, i32 %y) minsize {
   %r = xor i32 %x, %y
   ret i32 %r
@@ -112,7 +147,7 @@ define i32 @compact(i32 %x, i32 %y) minsize {
 ; a sum of raw differences with zero would be wrong on cancellation.
 ; CHECK-LABEL: wide_eq:
 ; CHECK-NOT: call
-; CHECK-COUNT-2: jne
+; CHECK-COUNT-2: inline execute store success score {{.*}} vm_regs unless score {{.*}} vm_regs =
 ; CHECK: add
 ; CHECK-NOT: call
 ; CHECK: ret
@@ -184,3 +219,8 @@ define i32 @multi_use(i32 %x, i32 %y) {
 ; CHECK: div t4, 268435456
 ; CHECK: div t5, 268435456
 ; CHECK: ret
+
+; At low optimization levels share one full-width implementation.
+; SMALL-LABEL: __mcasm_and_255:
+; SMALL-COUNT-8: inline function std:_internal/bit_and_nibble
+; SMALL-NOT: __mcasm_and_

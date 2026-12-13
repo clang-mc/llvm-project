@@ -207,7 +207,7 @@ define i32 @sparse_and(i32 %x, i32 %y) {
 
 ; CHECK-LABEL: wide_add:
 ; CHECK: add
-; CHECK: {{jl|jg}}
+; CHECK: inline execute store success score {{.*}} vm_regs if score {{.*}} vm_regs <
 ; CHECK: add
 define i64 @wide_add(i64 %x, i64 %y) {
   %r = add i64 %x, %y
@@ -216,7 +216,7 @@ define i64 @wide_add(i64 %x, i64 %y) {
 
 ; CHECK-LABEL: wide_sub:
 ; CHECK: sub
-; CHECK: {{jl|jg}}
+; CHECK: inline execute store success score {{.*}} vm_regs if score {{.*}} vm_regs <
 ; CHECK: sub
 define i64 @wide_sub(i64 %x, i64 %y) {
   %r = sub i64 %x, %y

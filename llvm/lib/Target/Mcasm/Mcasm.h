@@ -41,8 +41,8 @@ FunctionPass *createMcasmISelDag(McasmTargetMachine &TM, CodeGenOptLevel OptLeve
 /// This pass initializes a global base register for PIC on x86-32.
 FunctionPass *createMcasmGlobalBaseRegPass();
 
-/// Keep the runtime calls at low optimization levels and for size.
-bool useMcasmLookup(const Function &F, CodeGenOptLevel OptLevel);
+/// Share one full-width lookup for size and at low optimization levels.
+bool specializeMcasmLookups(const Function &F, CodeGenOptLevel OptLevel);
 
 /// One bit per potentially nonzero base-16 digit, low digit first.
 inline unsigned getMcasmAndDigits(uint32_t Mask) {
@@ -55,10 +55,13 @@ inline unsigned getMcasmAndDigits(uint32_t Mask) {
 
 /// An isolated bit costs about half a digit lookup. Avoid expanding dense
 /// overlaps into separate bit extractions even for byte-sized operands.
-inline bool useMcasmBitProducts(uint32_t Mask, bool EnableLookup) {
+inline bool useMcasmBitProducts(uint32_t Mask, bool Specialize) {
   unsigned Bits = llvm::popcount(Mask);
-  return Bits <= 8 && (!EnableLookup ||
-                       Bits <= 2u * llvm::popcount(getMcasmAndDigits(Mask)));
+  // An inlined low nibble is cheaper than extracting two separate bits.
+  if (Specialize && Mask < 16)
+    return Bits == 1;
+  return Bits <= 8 &&
+         (!Specialize || Bits <= 2u * llvm::popcount(getMcasmAndDigits(Mask)));
 }
 
 /// Return a conservative mask of bits that both i32 operands can set.

@@ -72,10 +72,17 @@ enum NodeType : unsigned {
 
   // Bitwise intersection with a mask of active base-16 digits.
   LOOKUP_AND,
+  // Direct result of the 16x16 table for a single packed index.
+  LOOKUP_NIBBLE,
 
-  /// SETCC_DIA: (lhs, rhs, cc) → 0 or 1 via conditional-jump diamond.
-  /// Lowered by EmitInstrWithCustomInserter to SETCC32rri pseudo.
-  SETCC_DIA
+  /// Store the success of a signed score comparison as a 0/1 value.
+  SETCC_SCORE,
+
+  // Terminal accesses to physical VM slots. Never legalize them as C loads.
+  DATA_ADDRESS,
+  SLOT_LOAD,
+  SLOT_STORE,
+  SLOT_UPDATE
 };
 } // namespace McasmISD
 
@@ -102,20 +109,9 @@ public:
   void ReplaceNodeResults(SDNode *N, SmallVectorImpl<SDValue> &Results,
                           SelectionDAG &DAG) const override;
 
-  MachineBasicBlock *EmitInstrWithCustomInserter(MachineInstr &MI,
-                                                  MachineBasicBlock *MBB) const override;
-
-  /// mcasm is word-addressed and has no narrow (byte/halfword) load
-  /// instructions, so narrowing AND(load, mask) to a sub-word zextload is never
-  /// profitable.  More importantly, it would reintroduce a re-legalization loop:
-  ///   AND(wordload, mask) -> zextloadi8 (Custom) -> lowerByteSemanticLoad ->
-  ///   AND(wordload, mask) -> ...
-  /// Disabling load-width reduction breaks that cycle at its source.
-  bool shouldReduceLoadWidth(
-      SDNode *Load, ISD::LoadExtType ExtTy, EVT NewVT,
-      std::optional<unsigned> ByteOffset = std::nullopt) const override {
-    return false;
-  }
+  MachineBasicBlock *
+  EmitInstrWithCustomInserter(MachineInstr &MI,
+                              MachineBasicBlock *MBB) const override;
 
   ConstraintType getConstraintType(StringRef Constraint) const override;
   std::pair<unsigned, const TargetRegisterClass *>
@@ -211,8 +207,6 @@ private:
 
   // i64 support - custom lowering to libcalls
   SDValue LowerI64LibCall(SDValue Op, SelectionDAG &DAG, RTLIB::Libcall LC) const;
-  SDValue LowerI32BitLibCall(SDValue Op, SelectionDAG &DAG, StringRef Name,
-                             ArrayRef<SDValue> Args) const;
 
   // Shifts and bit masks expressed in native scoreboard arithmetic.
   SDValue lowerI32Shift(SDValue Op, SelectionDAG &DAG) const;

@@ -26,7 +26,7 @@
 
 using namespace llvm;
 
-bool llvm::useMcasmLookup(const Function &F, CodeGenOptLevel OptLevel) {
+bool llvm::specializeMcasmLookups(const Function &F, CodeGenOptLevel OptLevel) {
   return OptLevel >= CodeGenOptLevel::Default && !F.hasOptSize() &&
          !F.hasOptNone();
 }
@@ -45,9 +45,9 @@ uint32_t llvm::getMcasmBitOverlap(const BinaryOperator &BO) {
 
 namespace {
 
-static cl::opt<bool> McasmLowerBitopsToLibcalls(
+static cl::opt<bool> McasmLowerBitOps(
     "mcasm-lower-bitops-to-libcalls", cl::Hidden, cl::init(true),
-    cl::desc("Simplify bit operations and lower fallback calls before ISel"));
+    cl::desc("Simplify bit operations before ISel"));
 
 class McasmLowerBitOpsPass final : public ModulePass {
 public:
@@ -64,22 +64,10 @@ private:
 char McasmLowerBitOpsPass::ID = 0;
 
 static bool isRuntimeFunctionName(StringRef N) {
-  return N == "__bit_and" || N == "__bit_or" || N == "__bit_xor" ||
-         N == "__bit_not" || N == "__bit_shl" || N == "__bit_shr" ||
-         N == "__bit_sar" || N == "__pow2u" || N == "__adddi3" ||
-         N == "__subdi3";
+  return N == "__pow2u" || N == "__adddi3" || N == "__subdi3";
 }
 
-static FunctionCallee getFn(Module &M, StringRef Name, Type *RetTy,
-                            ArrayRef<Type *> Args) {
-  return M.getOrInsertFunction(Name, FunctionType::get(RetTy, Args, false));
-}
-
-// i32 bit-ops with a compile-time constant operand are lowered natively by the
-// backend (SelectionDAG) into mul/div/add/sub sequences, avoiding the __bit_*
-// libcalls.  Detect those here so the IR pass leaves them alone and they reach
-// the DAG.  For and/or/xor a constant on either side qualifies; for the shifts
-// the shift amount (operand 1) must be constant.
+// Leave constants for SelectionDAG to lower to scoreboard arithmetic.
 static bool hasNativeConstBitOp(BinaryOperator *BO) {
   if (!BO->getType()->isIntegerTy(32))
     return false;
@@ -189,110 +177,6 @@ static Value *matchBitTrickAbs(Instruction &I) {
   return buildBranchFriendlyAbs(I, X, false);
 }
 
-static Value *getWordBasePtr(IRBuilder<> &B, Value *Ptr, Type *IntPtrTy) {
-  return Ptr;
-}
-
-static Value *getByteLane(IRBuilder<> &B, Value *Ptr, Type *IntPtrTy) {
-  return ConstantInt::get(IntPtrTy, 0);
-}
-
-static Value *getBitShift(IRBuilder<> &B, Value *Lane, Type *IntPtrTy,
-                          Type *I32) {
-  Value *Shift = B.CreateShl(Lane, ConstantInt::get(IntPtrTy, 3),
-                             "mcasm.bitshift");
-  if (Shift->getType() != I32)
-    Shift = B.CreateTrunc(Shift, I32, "mcasm.bitshift32");
-  return Shift;
-}
-
-static void expandSubwordStore(StoreInst &SI, SmallVectorImpl<Instruction *> &ToErase,
-                               Type *I32, Type *IntPtrTy) {
-  Type *Ty = SI.getValueOperand()->getType();
-  if (!(Ty->isIntegerTy(8) || Ty->isIntegerTy(16)))
-    return;
-  if (SI.isVolatile() || SI.isAtomic())
-    return;
-
-  IRBuilder<> B(&SI);
-  B.SetCurrentDebugLocation(SI.getDebugLoc());
-
-  Value *Ptr = SI.getPointerOperand();
-  Value *Lane = getByteLane(B, Ptr, IntPtrTy);
-  Value *WordPtr = getWordBasePtr(B, Ptr, IntPtrTy);
-  auto *OldWord = B.CreateLoad(I32, WordPtr, "mcasm.oldword");
-  OldWord->setAlignment(Align(4));
-
-  Value *Shift = getBitShift(B, Lane, IntPtrTy, I32);
-  Value *Stored = B.CreateZExtOrTrunc(SI.getValueOperand(), I32, "mcasm.store32");
-
-  if (Ty->isIntegerTy(8)) {
-    Value *Mask = B.CreateShl(ConstantInt::get(I32, 0xFF), Shift, "mcasm.mask");
-    Value *Cleared =
-        B.CreateAnd(OldWord, B.CreateXor(Mask, ConstantInt::get(I32, -1)),
-                    "mcasm.cleared");
-    Value *Inserted = B.CreateShl(
-        B.CreateAnd(Stored, ConstantInt::get(I32, 0xFF)), Shift,
-        "mcasm.inserted");
-    auto *NewStore = B.CreateStore(B.CreateOr(Cleared, Inserted), WordPtr);
-    NewStore->setAlignment(Align(4));
-    ToErase.push_back(&SI);
-    return;
-  }
-
-  bool SingleWordHalfword = SI.getAlign() >= Align(2);
-  if (SingleWordHalfword) {
-    Value *Mask =
-        B.CreateShl(ConstantInt::get(I32, 0xFFFF), Shift, "mcasm.mask16");
-    Value *Cleared =
-        B.CreateAnd(OldWord, B.CreateXor(Mask, ConstantInt::get(I32, -1)),
-                    "mcasm.cleared16");
-    Value *Inserted = B.CreateShl(
-        B.CreateAnd(Stored, ConstantInt::get(I32, 0xFFFF)), Shift,
-        "mcasm.inserted16");
-    auto *NewStore = B.CreateStore(B.CreateOr(Cleared, Inserted), WordPtr);
-    NewStore->setAlignment(Align(4));
-    ToErase.push_back(&SI);
-    return;
-  }
-
-  Value *LowByte = B.CreateAnd(Stored, ConstantInt::get(I32, 0xFF), "mcasm.lo");
-  Value *HighByte = B.CreateAnd(B.CreateLShr(Stored, ConstantInt::get(I32, 8)),
-                                ConstantInt::get(I32, 0xFF), "mcasm.hi");
-
-  Value *LowMask =
-      B.CreateShl(ConstantInt::get(I32, 0xFF), Shift, "mcasm.lowmask");
-  Value *LowCleared =
-      B.CreateAnd(OldWord, B.CreateXor(LowMask, ConstantInt::get(I32, -1)),
-                  "mcasm.lowcleared");
-  Value *LowInserted = B.CreateShl(LowByte, Shift, "mcasm.lowinserted");
-  auto *FirstStore = B.CreateStore(B.CreateOr(LowCleared, LowInserted), WordPtr);
-  FirstStore->setAlignment(Align(4));
-
-  Value *NextPtrInt =
-      B.CreateAdd(B.CreatePtrToInt(Ptr, IntPtrTy), ConstantInt::get(IntPtrTy, 1),
-                  "mcasm.nextptrint");
-  Value *NextPtr = B.CreateIntToPtr(NextPtrInt, Ptr->getType(), "mcasm.nextptr");
-  Value *NextLane = getByteLane(B, NextPtr, IntPtrTy);
-  Value *NextWordPtr = getWordBasePtr(B, NextPtr, IntPtrTy);
-  auto *NextOld = B.CreateLoad(I32, NextWordPtr, "mcasm.nextoldword");
-  NextOld->setAlignment(Align(4));
-  Value *NextShift = getBitShift(B, NextLane, IntPtrTy, I32);
-  Value *NextMask =
-      B.CreateShl(ConstantInt::get(I32, 0xFF), NextShift, "mcasm.nextmask");
-  Value *NextCleared =
-      B.CreateAnd(NextOld, B.CreateXor(NextMask, ConstantInt::get(I32, -1)),
-                  "mcasm.nextcleared");
-  Value *NextInserted =
-      B.CreateShl(HighByte, NextShift, "mcasm.nextinserted");
-  auto *SecondStore =
-      B.CreateStore(B.CreateOr(NextCleared, NextInserted), NextWordPtr);
-  SecondStore->setAlignment(Align(4));
-  (void)FirstStore;
-  (void)SecondStore;
-  ToErase.push_back(&SI);
-}
-
 static Value *branchifySelect(SelectInst &Sel) {
   BasicBlock *ThenBB = nullptr;
   BasicBlock *ElseBB = nullptr;
@@ -323,7 +207,7 @@ static Value *tryVariableMask(IRBuilder<> &B, Value *X, Value *Mask) {
 }
 
 // Replace bitwise operations while the operands still expose known bits.
-static Value *tryNativeBitOp(BinaryOperator &BO, bool EnableLookup) {
+static Value *tryNativeBitOp(BinaryOperator &BO, bool Specialize) {
   if (!BO.getType()->isIntegerTy(32) || hasNativeConstBitOp(&BO))
     return nullptr;
   IRBuilder<> B(&BO);
@@ -366,7 +250,7 @@ static Value *tryNativeBitOp(BinaryOperator &BO, bool EnableLookup) {
     Common = tryVariableMask(B, R, L);
   if (!Common) {
     unsigned Bits = llvm::popcount(Overlap);
-    if (!useMcasmBitProducts(Overlap, EnableLookup) ||
+    if (!useMcasmBitProducts(Overlap, Specialize) ||
         (BO.getFunction()->hasOptSize() && Bits > 1))
       return nullptr;
     // For a small overlap compute just the common digits. Scale one
@@ -440,45 +324,22 @@ static bool lowerScaledProduct(TruncInst &Trunc, const DataLayout &DL) {
 bool McasmLowerBitOpsPass::runOnModule(Module &M) {
   bool Changed = false;
 
-  if (!McasmLowerBitopsToLibcalls)
+  if (!McasmLowerBitOps)
     return false;
 
   LLVMContext &Ctx = M.getContext();
   Type *I32 = Type::getInt32Ty(Ctx);
   Type *I64 = Type::getInt64Ty(Ctx);
 
-  // Keep subword loads in IR so SelectionDAG lowering can preserve byte
-  // semantics. Rewrite subword stores here into explicit i32 RMW sequences to
-  // avoid pathological byte-store DAG lowering.
-  {
-    SmallVector<Instruction *, 128> ToEraseMem;
-    for (Function &F : M) {
-      if (F.isDeclaration() || isRuntimeFunctionName(F.getName()))
-        continue;
-
-      for (BasicBlock &BB : F) {
-        for (Instruction &I : BB) {
-          if (auto *SI = dyn_cast<StoreInst>(&I)) {
-            expandSubwordStore(*SI, ToEraseMem, I32, Type::getInt32Ty(Ctx));
-            if (!ToEraseMem.empty() && ToEraseMem.back() == SI)
-              Changed = true;
-          }
-        }
-      }
-    }
-
-    for (auto It = ToEraseMem.rbegin(), End = ToEraseMem.rend(); It != End;
-         ++It)
-      (*It)->eraseFromParent();
-  }
-
+  // Preserve the original width, alignment and address of all memory
+  // accesses until SelectionDAG can select the correct physical lane.
   SmallVector<Instruction *, 128> ToErase;
 
   for (Function &F : M) {
     if (F.isDeclaration() || isRuntimeFunctionName(F.getName()))
       continue;
 
-    bool EnableLookup = useMcasmLookup(F, OptLevel);
+    bool Specialize = specializeMcasmLookups(F, OptLevel);
     SmallVector<SelectInst *, 32> SelectsToBranchify;
     SmallVector<Instruction *, 16> AbsToBranchify;
     SmallVector<BinaryOperator *, 8> BitOps;
@@ -517,7 +378,7 @@ bool McasmLowerBitOpsPass::runOnModule(Module &M) {
     // Visit consumers first so that masks and shifts on their inputs are
     // still visible to ValueTracking.
     for (BinaryOperator *BO : reverse(BitOps)) {
-      if (Value *V = tryNativeBitOp(*BO, EnableLookup)) {
+      if (Value *V = tryNativeBitOp(*BO, Specialize)) {
         BO->replaceAllUsesWith(V);
         BO->eraseFromParent();
         Changed = true;
@@ -660,25 +521,6 @@ bool McasmLowerBitOpsPass::runOnModule(Module &M) {
           Changed = true;
           continue;
         }
-
-        // Leave intersections visible to SelectionDAG for digit selection
-        // and sharing across AND, OR and XOR. Keep compact libcalls for size.
-        if (EnableLookup)
-          continue;
-        auto *BO = dyn_cast<BinaryOperator>(&I);
-        if (!BO || !BO->isBitwiseLogicOp() || !BO->getType()->isIntegerTy(32) ||
-            hasNativeConstBitOp(BO) || BO->use_empty())
-          continue;
-
-        StringRef Name = BO->getOpcode() == Instruction::And  ? "__bit_and"
-                         : BO->getOpcode() == Instruction::Or ? "__bit_or"
-                                                              : "__bit_xor";
-        FunctionCallee Helper = getFn(M, Name, I32, {I32, I32});
-        IRBuilder<> B(BO);
-        BO->replaceAllUsesWith(
-            B.CreateCall(Helper, {BO->getOperand(0), BO->getOperand(1)}));
-        ToErase.push_back(BO);
-        Changed = true;
       }
     }
 

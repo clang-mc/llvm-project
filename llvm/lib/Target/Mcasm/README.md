@@ -1,177 +1,51 @@
-# Mcasm Backend - 简化的 32 位整数后端
+# Mcasm 后端与 C ABI v2
 
-## 概述
+Mcasm 是 clang-mc 数据包工具链使用的 32 位 LLVM 目标。Clang 产生的 LLVM IR 使用普通字节地址。后端通过 SelectionDAG 生成 Mcasm 文本，交由配套的 clang-mc 汇编器和运行库生成数据包。`-O0` 也走 SelectionDAG。
 
-Mcasm 是一个从 X86 后端简化而来的最小化 LLVM 后端，专注于 32 位整数指令集。
+## 构建和验证
 
-## 特性
+在 llvm-project 根目录配置独立构建目录。以下命令假定使用 Ninja、Release 配置和单配置输出路径。
 
-### 支持的功能
-- ✅ 32 位整数运算（i8, i16, i32）
-- ✅ 基础算术指令：ADD, SUB, MUL, DIV
-- ✅ 逻辑指令：AND, OR, XOR, NOT
-- ✅ 移位和旋转指令
-- ✅ 条件移动指令（CMOV）
-- ✅ 控制流：JMP, CALL, RET
-- ✅ 条件跳转
-- ✅ 栈操作：PUSH, POP
-- ✅ FastCall 和 C 调用约定
-- ✅ 完整的 SelectionDAG 代码生成
-
-### 不支持的功能
-- ❌ 浮点运算（无 x87, SSE, AVX）
-- ❌ 向量指令（无 MMX, SSE, AVX, AVX-512）
-- ❌ 64 位模式（仅 32 位）
-- ❌ 原子指令和多线程支持
-- ❌ GlobalISel
-- ❌ 内联汇编解析
-- ❌ 反汇编
-
-## 寄存器
-
-### 支持的寄存器类
-- **GR8**: AL, CL, DL, BL, AH, CH, DH, BH（8 位）
-- **GR16**: AX, CX, DX, BX, SI, DI, BP, SP（16 位）
-- **GR32**: EAX, ECX, EDX, EBX, ESI, EDI, EBP, ESP（32 位）
-
-### 特殊寄存器
-- **EFLAGS**: 标志寄存器
-- **EIP**: 指令指针
-- **段寄存器**: CS, DS, SS, ES, FS, GS
-
-## 调用约定
-
-### FastCall
-- 前两个整数参数通过 ECX 和 EDX 传递
-- 其余参数通过栈传递
-- 返回值通过 EAX（和 EDX，对于 64 位返回值）
-
-### C 调用约定
-- 前三个 `inreg` 参数通过 EAX, EDX, ECX 传递
-- 其余参数通过栈传递
-- 调用者清理栈
-
-## CPU 定义
-
-支持三个基础 CPU 类型：
-- **generic**: 通用 32 位处理器（支持 CMOV, NOPL, CX8）
-- **i386**: 基础 386 处理器
-- **i686**: 686 兼容处理器（支持 CMOV, NOPL）
-
-## 目录结构
-
-```
-Mcasm/
-├── README.md                      # 本文件
-├── IMPLEMENTATION_STATUS.md       # 详细实施状态报告
-├── BACKUP_FILES.md                # 备份文件说明
-├── CMakeLists.txt                 # 构建配置
-├── Mcasm.h                        # 主头文件
-├── Mcasm.td                       # TableGen 主文件
-├── McasmInstrInfo.td              # 指令定义
-├── McasmRegisterInfo.td           # 寄存器定义
-├── McasmCallingConv.td            # 调用约定
-├── McasmSubtarget.h/cpp           # Subtarget 实现
-├── McasmISelLowering.h/cpp        # 指令选择 Lowering
-├── McasmFrameLowering.h/cpp       # 栈帧管理
-├── McasmTargetMachine.h/cpp       # Target Machine
-├── McasmInstr*.td                 # 各类指令定义文件
-├── Mcasm*.cpp                     # 各类 C++ 实现文件
-├── MCTargetDesc/                  # MC 层描述
-└── TargetInfo/                    # Target 信息
+```sh
+cmake -S llvm -B build-mcasm -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLVM_ENABLE_PROJECTS=clang -DLLVM_TARGETS_TO_BUILD=Mcasm
+cmake --build build-mcasm --target clang llc opt llvm-link FileCheck not split-file llvm-as llvm-dis count
+python build-mcasm/bin/llvm-lit.py -v --timeout=10 llvm/test/CodeGen/Mcasm clang/test/CodeGen/mcasm-abi.c
+build-mcasm/bin/clang -target mcasm -S -O2 -mllvm -verify-machineinstrs input.c -o output.mcasm
 ```
 
-## 文件统计
+使用配套的 [clang-mc](https://github.com/clang-mc/clang-mc) 编译器资源和目标头文件。更新 ABI 后依次执行其 `src/resources` 中的 `build_compiler-rt.sh`、`build_libc.sh`、`build_libmc.sh`、`build_crt.sh`，在仓库根目录执行 `xmake`，并重新编译全部 C 输入。完整 LTO 依赖同版本的运行库位码、`llvm-link` 和 `opt`。运行时差分测试入口为该仓库的 `tests/run_memory_abi_tests.py`。
 
-### 主要文件行数
-- Mcasm.td: 111 行（从 2,101 行简化）
-- McasmInstrInfo.td: 58 行（从 99 行简化）
-- McasmCallingConv.td: 103 行（从 1,225 行简化）
-- McasmRegisterInfo.td: 182 行（从 869 行简化）
+## 地址与表示
 
-### 总体统计
-- TableGen 文件: 20 个（从 62 个减少）
-- C++ 文件: ~84 个（从 ~100 个减少）
-- 总行数: ~80,000 行（从 224,161 行减少，缩减 64%）
+[共享定义](../../../include/llvm/TargetParser/McasmABI.h) 供 Clang、Triple 和 TargetMachine 使用。小端 ILP32 的 DataLayout 为
 
-## 使用限制
+```text
+e-p:32:32-i8:8:8-i16:16:16-i32:32:32-i64:32-f32:32-f64:32-a:0:32-n32
+```
 
-**重要**: 此后端**未注册**到 LLVM 构建系统，仅作为独立文件夹存在。
+| C 对象 | 大小和自然对齐，单位为字节 |
+| --- | --- |
+| `_Bool`、`char` | 1、1 |
+| `short` | 2、2 |
+| `int`、`long`、`float`、指针 | 4、4 |
+| `long long`、`double` | 8、4 |
 
-### 为什么不注册？
-1. 保持 LLVM 构建的纯净性
-2. 避免与 X86 后端冲突
-3. 作为学习和实验性项目
+- 数据指针、GEP、字段偏移、栈对象大小和指针整数转换使用字节。物理内存操作数、`rsp` 和 `shp` 使用槽号。地址 `p` 对应槽 `p / 4`，起始位为 `8 * (p % 4)`。例如字符 ABCD 的四个字节组成槽 `0x44434241`。C 字符串的末尾零还需要一个字节。
+- C 包的槽 0 保留，栈位于 `[1, 0x4000)`，静态区位于 `[0x4000, 0x20000)`，分配器使用 `[0x20000, 0x800000)`。函数指针采用 `movd` 分配的不透明编号，0 为空函数指针。
+- Clang 定义 `__MCASM_ABI_VERSION__`，在 IR 中记录 `mcasm-c-abi`，后端输出 `cabi 2`。版本冲突会报错。无标记的旧 C 汇编与手写汇编无法可靠区分。不要只给旧文件补标记。
 
-### 如果需要使用
+## 访存和初始化
 
-要使用此后端，需要：
-1. 将其注册到 LLVM 构建系统
-2. 添加到 `LLVM_ALL_TARGETS` 或 `LLVM_EXPERIMENTAL_TARGETS_TO_BUILD`
-3. 在 Triple 类中添加 Mcasm 目标支持
-4. 重新构建 LLVM
+`McasmISelLowering.cpp` 按真实对齐拆分访问。目标节点 `SLOT_LOAD`、`SLOT_STORE` 和 `SLOT_UPDATE` 携带访存链。对齐的 i32 直接访问一个槽。窄写入在 DAG 排序后、寄存器分配前展开为读改写，保留相邻字节。把未对齐的通用 i32 访问重新放回合法化流程可能导致拆分和扩宽循环。`volatile` 保留操作次序，跨槽和部分写入没有原子性保证。
 
-## 设计原则
+`McasmAsmPrinter.cpp` 按 DataLayout 打包静态槽。数据符号地址为 `槽号 * 4 + 字节偏移`。每份输入都能提供 `cinit`，包括没有 `main` 的库。汇编器在放置全部输入的静态数据和对齐填充后执行指针修正，再启动程序。
 
-1. **简单性**: 移除所有非必要功能
-2. **可维护性**: 代码量减少 64%，更易理解
-3. **完整性**: 保留完整的代码生成框架
-4. **兼容性**: 基于成熟的 X86 后端，架构可靠
+## 调用与栈
 
-## 学习价值
+前八个参数字使用 `r0` 到 `r7`，其余字在入口 `[rsp]` 起连续排列。32 位结果位于 `rax`，64 位结果的高字位于 `t0`。`x0` 到 `x15` 由被调方保存。`call` 本身不调整 `rsp`。栈初始值为 16384，栈帧和调用区调节量由字节换算成整槽。变长栈或高对齐局部对象需要稳定帧基址。
 
-此后端适合用于：
-- 学习 LLVM 后端开发
-- 理解 TableGen 和指令选择
-- 研究调用约定和 ABI
-- 作为自定义后端的起点
-- 教学演示
+带 `byval` 的结构体实参由调用方在自己的帧内按声明的大小和对齐复制，传给被调方的是副本的字节地址。大对象的复制可以调用 `memcpy`，因此先复制再准备出栈参数，携带 `byval` 的调用不走尾调用。带 `sret` 的指针仍指向调用方指定的返回缓冲区。
 
-## 与 X86 的主要区别
+可变参数由被调方保存尚未消耗的参数寄存器，保存区紧接来访栈参数。调用方无需复制寄存器参数。`va_list` 是字节指针，每个参数字前进 4 字节。内联命令调用的函数若覆盖固定寄存器，必须在约束中声明，包括用 `rax` 返回的 VM 辅助函数。
 
-| 特性 | X86 | Mcasm |
-|------|-----|-------|
-| 支持模式 | 16/32/64 位 | 仅 32 位 |
-| 浮点支持 | x87, SSE, AVX | 无 |
-| 向量支持 | MMX, SSE, AVX, AVX-512 | 无 |
-| 调用约定 | 10+ 种 | 2 种（FastCall, C） |
-| CPU 定义 | 100+ 个 | 3 个 |
-| TableGen 文件 | 62 个 | 20 个 |
-| 总行数 | 224,161 | ~80,000 |
-
-## 已知问题
-
-1. 未在实际硬件上测试
-2. 某些 TableGen 文件可能包含未使用的定义
-3. McasmSubtarget.h 仍包含一些 SSE/AVX 方法定义
-4. 缺少测试用例
-
-## 后续改进建议
-
-1. 创建测试套件
-2. 简化 McasmSubtarget.h
-3. 清理剩余的 TableGen 文件
-4. 添加文档和示例
-5. 如果需要，注册到 LLVM 构建系统
-
-## 参考资料
-
-- [LLVM 后端开发文档](https://llvm.org/docs/WritingAnLLVMBackend.html)
-- [TableGen 文档](https://llvm.org/docs/TableGen/)
-- [X86 后端源码](../X86/)
-
-## 贡献
-
-此项目是一个简化和学习性质的项目，欢迎改进建议。
-
-## 许可证
-
-与 LLVM 项目相同，使用 Apache License 2.0 with LLVM Exceptions。
-## VarArg ABI Notes
-
-- Variadic callees own the vararg register save area. The caller does not mirror `r0-r7` into `[rsp + off]`.
-- `LowerFormalArguments` spills unnamed register arguments into a callee save area and points `va_list` at that linearized region.
-- `va_list` remains `void *` and advances in 4-byte steps across the saved-register area and then the incoming stack arguments.
-- Mcasm now emits a real stack frame in prologue and epilogue so local frame, vararg save area, outgoing call frame, and incoming arguments do not alias on bare `[rsp]`.
-- Mcasm does not support FastISel. All codegen, including `-O0`, is intentionally routed through SelectionDAG.
-- `CALL` still does not implicitly modify `rsp`; stack movement is explicit in frame lowering and dynamic stack allocation paths.
+项目遵循 LLVM 的 Apache License 2.0 with LLVM Exceptions。

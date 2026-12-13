@@ -26,13 +26,15 @@ attributes #0 = { noinline nounwind optnone }
 ; Check that the cap field is addressed relative to the base of the struct
 ; and is still read through that same pointer after the byte store.
 ; CHECK-LABEL: main:
-; CHECK:      mov [rsp], [[BUF:r[0-9]+]]
-; CHECK:      mov [[CAP:r[0-9]+]], rsp
-; CHECK-NEXT: add [[CAP]], 4
-; CHECK-NEXT: mov {{\[}}[[CAP]]{{\]}}, 64
-; CHECK:      mov [[PTR:r[0-9]+]], [rsp]
-; CHECK-NEXT: mov [[WORD:r[0-9]+]], {{\[}}[[PTR]]{{\]}}
-; CHECK-NEXT: div [[WORD]], 256
-; CHECK-NEXT: mul [[WORD]], 256
-; CHECK-NEXT: mov {{\[}}[[PTR]]{{\]}}, [[WORD]]
-; CHECK:      mov rax, {{\[}}[[CAP]]{{\]}}
+; CHECK: mov [[BUF:r[0-9]+]], rsp
+; CHECK-NEXT: mul [[BUF]], 4
+; CHECK-NEXT: add [[BUF]], 12
+; CHECK-NEXT: mov [rsp], [[BUF]]
+; CHECK-NEXT: mov [rsp+1], 64
+; CHECK: mov [[PTR:r[0-9]+]], [rsp]
+; CHECK: rem {{.*}}, 4
+; CHECK: div [[PTR]], 4
+; CHECK: mov [[WORD:r[0-9]+]], {{\[}}[[PTR]]{{\]}}
+; CHECK: rem {{.*}}, 256
+; CHECK: mov {{\[}}[[PTR]]{{\]}}, [[WORD]]
+; CHECK-NEXT: mov rax, [rsp+1]

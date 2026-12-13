@@ -20,19 +20,17 @@ entry:
   ret i32 %sum
 }
 
-; CHECK-LABEL: _start:
-; CHECK-NEXT: // %bb.0:
-; CHECK-NEXT: mov	r0, holder
-; CHECK-NEXT: mov	r1, str
-; CHECK-NEXT: mov	[r0], r1
-; CHECK-NEXT: mov	r0, holder_off
-; CHECK-NEXT: mov	r1, str
-; CHECK-NEXT: add	r1, 1
-; CHECK-NEXT: mov	[r0], r1
-; CHECK-NEXT: mov	r0, 0
-; CHECK-NEXT: mov	r1, 0
-; CHECK-NEXT: call	main
-
-; CHECK: static holder [0, 0, 0, 0]
-; CHECK: static holder_off [0, 0, 0, 0]
-; CHECK: static str [97, 98, 99, 0]
+; CHECK-LABEL: cinit
+; CHECK-NEXT: mov r0, holder
+; CHECK-NEXT: mov r1, __mcasm_data_2e737472
+; CHECK-NEXT: mul r1, 4
+; CHECK-NEXT: mov [r0], r1
+; CHECK-NEXT: mov r0, holder_off
+; CHECK-NEXT: mov r1, __mcasm_data_2e737472
+; CHECK-NEXT: mul r1, 4
+; CHECK-NEXT: add r1, 1
+; CHECK-NEXT: mov [r0], r1
+; CHECK-NEXT: ret
+; CHECK: static holder [0]
+; CHECK: static holder_off [0]
+; CHECK: static __mcasm_data_2e737472 [6513249]
