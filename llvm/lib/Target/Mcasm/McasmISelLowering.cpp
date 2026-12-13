@@ -633,7 +633,7 @@ bool McasmTargetLowering::IsEligibleForTailCallOptimization(
   if (NumBytesOut > CallerArgStackSize)
     return false;
 
-  // Determine whether the callee is reachable by JMP/JMPD.
+  // Only a direct local label is reachable by JMP.
   if (auto *G = dyn_cast<GlobalAddressSDNode>(Callee)) {
     const GlobalValue *GV = G->getGlobal();
     const auto *F = dyn_cast<Function>(GV);
@@ -647,13 +647,9 @@ bool McasmTargetLowering::IsEligibleForTailCallOptimization(
     return true;
   }
 
-  // Libcalls / runtime symbols also become `extern` labels -> not JMP-able.
-  if (isa<ExternalSymbolSDNode>(Callee))
-    return false;
-
-  // Indirect call through a register value (function pointer / label
-  // reference): JMPD can target it.
-  return true;
+  // Runtime symbols use external labels. The assembler has CALLD but no
+  // dynamic jump, so indirect calls need a real call and return as well.
+  return false;
 }
 
 SDValue McasmTargetLowering::LowerCall(
@@ -677,10 +673,11 @@ SDValue McasmTargetLowering::LowerCall(
   // Get the size of the outgoing arguments stack space
   unsigned NumBytes = CCInfo.getStackSize();
 
-  // Decide whether this call can really be lowered as a mcasm tail call
-  // (JMP/JMPD to the callee). If not, fall back to a normal CALL+RET.
-  if (IsTailCall)
+  if (IsTailCall) {
     IsTailCall = IsEligibleForTailCallOptimization(CLI, ArgLocs, CCInfo);
+    if (!IsTailCall && CLI.CB && CLI.CB->isMustTailCall())
+      report_fatal_error("mcasm: cannot lower this musttail call to a local jump");
+  }
 
   // The ABI passes a byval aggregate as a pointer to the caller's private
   // copy. Materialize it before CALLSEQ_START: a large copy can itself call
@@ -707,8 +704,14 @@ SDValue McasmTargetLowering::LowerCall(
   // A tail call reuses the caller's incoming argument area for any outgoing
   // stack arguments (see below) and therefore emits no call-frame sequence.
   // Only a normal call brackets its stack arguments with CALLSEQ_START/END.
+  SDValue OutgoingBase;
   if (!IsTailCall && NumBytes > 0) {
     Chain = DAG.getCALLSEQ_START(Chain, NumBytes, 0, dl);
+    // A dynamic alloca or another call may have moved rsp. An unchained
+    // RegisterSDNode lets CSE reuse the previous call's argument address.
+    SDValue SP = DAG.getCopyFromReg(Chain, dl, Mcasm::rsp, MVT::i32);
+    Chain = SP.getValue(1);
+    OutgoingBase = byteAddress(SP, dl, DAG);
   }
 
   auto materializeSextExtractI32 = [&](SDValue V) -> SDValue {
@@ -801,11 +804,8 @@ SDValue McasmTargetLowering::LowerCall(
       } else {
         // CCState stack offsets are already byte offsets and must remain so
         // until the final direct word memory operand is formed.
-        SDValue PtrOff = DAG.getIntPtrConstant(ByteOff, dl);
-        PtrOff = DAG.getNode(ISD::ADD, dl, MVT::i32,
-                             byteAddress(DAG.getRegister(Mcasm::rsp, MVT::i32),
-                                         dl, DAG),
-                             PtrOff);
+        SDValue PtrOff = DAG.getNode(ISD::ADD, dl, MVT::i32, OutgoingBase,
+                                     DAG.getIntPtrConstant(ByteOff, dl));
         MemOpChains.push_back(DAG.getStore(Chain, dl, Arg, PtrOff,
                                            MachinePointerInfo()));
       }

@@ -100,10 +100,14 @@ entry:
 ; CHECK: mov rax, [r0]
 ; CHECK-LABEL: vararg_call_shadow:
 ; CHECK: sub rsp, 3
+; CHECK: mov t1, [rsp+4]
+; CHECK: mov t2, [rsp+3]
 ; CHECK: mul t3, 4
 ; CHECK: mov [r0], r7
-; CHECK: add r0, 8
-; CHECK: mov [r0], t2
-; CHECK: add t3, 4
+; CHECK: add r0, 4
+; CHECK-NEXT: div r0, 4
+; CHECK-NEXT: mov [r0], t2
+; CHECK-NEXT: add t3, 8
+; CHECK-NEXT: div t3, 4
 ; CHECK: mov [t3], t1
 ; CHECK: call vcallee
