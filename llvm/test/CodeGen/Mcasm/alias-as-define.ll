@@ -8,7 +8,8 @@ entry:
 
 @__cmpdf2 = alias i32 (i32, i32), ptr @__ledf2
 
-@callback = global ptr @__cmpdf2
+@add = alias i32 (i32, i32), ptr @__ledf2
+@callback = global ptr @add
 @data = global i32 12
 @data_alias = alias i32, ptr @data
 @ref = global ptr @data_alias
@@ -25,11 +26,14 @@ entry:
 
 ; CHECK: #define __cmpdf2 __ledf2
 ; CHECK-NOT: __cmpdf2 = __ledf2
-; CHECK: #define [[DATA:[a-zA-Z0-9_]+]] {{[a-zA-Z0-9_]+}}
+; CHECK-NOT: #define add
+; CHECK-NOT: #define data_alias
 ; CHECK-LABEL: cinit
-; CHECK: movd r1, __cmpdf2
+; CHECK: movd r1, __ledf2
 ; CHECK-NEXT: mov [r0], r1
-; CHECK: mov r1, [[DATA]]
+; CHECK: mov r1, [[DATA:[a-zA-Z0-9_]+]]
 ; CHECK-NEXT: mul r1, 4
 ; CHECK-LABEL: address:
-; CHECK: movd rax, __cmpdf2
+; CHECK: movd rax, __ledf2
+; CHECK: call __ledf2
+; CHECK: static [[DATA]] {{.*}}[12]

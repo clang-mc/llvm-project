@@ -607,32 +607,17 @@ void McasmAsmPrinter::emitStartOfAsmFile(Module &M) {
     OutStreamer->emitRawText("#include \"_ll_crt\"");
   OutStreamer->emitRawText("");  // Blank line
 
-  // mcasm has no native symbol alias syntax (e.g. "a = b").
-  // Materialize direct aliases as preprocessor defines.
-  MacroAliases.clear();
-  bool EmittedAliasDefines = false;
+  // Separately compiled compiler-rt headers expose public aliases such as
+  // __cmpdf2 to other translation units. Only publish implementation-reserved
+  // names here. All in-module references use the target symbol directly.
   for (const GlobalAlias &GA : M.aliases()) {
-    if (GA.hasAvailableExternallyLinkage())
+    if (GA.hasLocalLinkage() || GA.hasAvailableExternallyLinkage() ||
+        !GA.getName().starts_with("__") || !isMcasmFunctionSymbol(&GA))
       continue;
-    const auto *Aliasee =
-        dyn_cast<GlobalValue>(GA.getAliasee()->stripPointerCasts());
-    if (!Aliasee)
-      continue;
-    MCSymbol *AliasSym = getSymbol(&GA);
-    MCSymbol *TargetSym = getSymbol(Aliasee);
-    StringRef AliasName = AliasSym->getName();
-    StringRef TargetName = TargetSym->getName();
-    if (AliasName == TargetName)
-      continue;
-    if (!isMacroIdentifier(AliasName) || !isMacroIdentifier(TargetName))
-      continue;
-    OutStreamer->emitRawText(
-        (Twine("#define ") + AliasName + " " + TargetName).str());
-    MacroAliases.insert(&GA);
-    EmittedAliasDefines = true;
+    StringRef Target = getSymbol(&GA)->getName();
+    if (isMacroIdentifier(GA.getName()) && isMacroIdentifier(Target))
+      OutStreamer->emitRawText(Twine("#define ") + GA.getName() + " " + Target);
   }
-  if (EmittedAliasDefines)
-    OutStreamer->emitRawText("");
 
   // Emit extern declarations for dllimport functions
   for (const Function &F : M) {
@@ -1133,12 +1118,8 @@ void McasmAsmPrinter::emitInstruction(const MachineInstr *MI) {
 }
 
 void McasmAsmPrinter::emitGlobalAlias(const Module &, const GlobalAlias &GA) {
-  if (!MacroAliases.contains(&GA)) {
-    report_fatal_error(Twine("mcasm does not support this alias form: ") +
-                       GA.getName());
-  }
-  // Handled in emitStartOfAsmFile() as #define lines.
-  // Suppress default AsmPrinter alias assignment emission.
+  // Validate even an unused alias and suppress the generic alias assignment.
+  (void)getSymbol(&GA);
 }
 
 void McasmAsmPrinter::emitGlobalIFunc(Module &, const GlobalIFunc &GI) {

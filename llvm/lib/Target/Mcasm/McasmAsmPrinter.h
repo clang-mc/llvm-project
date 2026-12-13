@@ -17,7 +17,6 @@
 #define LLVM_LIB_TARGET_MCASM_MCASMASMPRINTER_H
 
 #include "llvm/ADT/SetVector.h"
-#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/CodeGen/AsmPrinter.h"
@@ -55,7 +54,6 @@ class LLVM_LIBRARY_VISIBILITY McasmAsmPrinter : public AsmPrinter {
   DenseMap<const Function *, unsigned> InlineAsmCounter;
   SmallVector<InlineAsmHelperRecord, 16> InlineAsmHelpers;
   StringMap<unsigned> InlineAsmHelperIndexByKey;
-  SmallPtrSet<const GlobalAlias *, 16> MacroAliases;
   SmallSetVector<unsigned, 8> AndHelpers;
   SmallVector<McasmRuntimeStaticInitRecord, 16> RuntimeStaticInits;
 

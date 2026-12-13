@@ -15,6 +15,7 @@
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/IR/Function.h"
+#include "llvm/IR/GlobalAlias.h"
 #include "llvm/IR/GlobalValue.h"
 #include "llvm/IR/Mangler.h"
 #include "llvm/IR/Metadata.h"
@@ -24,6 +25,7 @@
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/RandomNumberGenerator.h"
+#include "llvm/Target/TargetMachine.h"
 #include <array>
 
 using namespace llvm;
@@ -75,12 +77,25 @@ bool llvm::shouldAnonymizeMcasmStaticData(const GlobalValue *GV) {
   return McasmAnonymizeStaticData;
 }
 
+static bool isMcasmRegisterName(StringRef Name) {
+  if (Name.equals_insensitive("rax") || Name.equals_insensitive("rsp") ||
+      Name.equals_insensitive("shp"))
+    return true;
+  if (Name.size() < 2 || Name.size() > 3)
+    return false;
+  char Bank = toLower(Name.front());
+  unsigned Index;
+  if (Name.drop_front().getAsInteger(10, Index))
+    return false;
+  return Bank == 'x' ? Index < 16 : (Bank == 'r' || Bank == 't') && Index < 8;
+}
+
 static std::string sanitizeMcasmDataSymbolName(StringRef RawName) {
   // Stripping dots merged .str, str and LLVM-generated private constants.
   // Escape the prefix itself too, so a C identifier cannot alias an encoding.
   constexpr StringLiteral Prefix("__mcasm_data_");
   if (RawName.starts_with(Prefix) || RawName.empty() ||
-      isDigit(RawName.front()) ||
+      isDigit(RawName.front()) || isMcasmRegisterName(RawName) ||
       !llvm::all_of(RawName, [](char C) { return isAlnum(C) || C == '_'; }))
     return (Twine(Prefix) + toHex(RawName, true)).str();
   return RawName.str();
@@ -104,6 +119,16 @@ static std::string createHiddenStaticSymbolName() {
 MCSymbol *McasmTargetObjectFile::getTargetSymbol(const GlobalValue *GV,
                                                   const TargetMachine &TM) const {
   SmallString<128> NameStr;
+
+  // Resolve only symbol operands. A textual macro for an alias such as
+  // "add" would rewrite instructions and inline command text as well.
+  if (const auto *GA = dyn_cast<GlobalAlias>(GV)) {
+    const auto *Target = dyn_cast<GlobalValue>(GA->getAliasee()->stripPointerCasts());
+    if (!Target)
+      report_fatal_error(Twine("mcasm does not support this alias form: ") +
+                         GA->getName());
+    return TM.getSymbol(Target);
+  }
 
   // Check if this is a function with DLL storage class
   if (const auto *F = dyn_cast<Function>(GV)) {
