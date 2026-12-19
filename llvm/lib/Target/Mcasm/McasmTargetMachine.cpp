@@ -558,9 +558,45 @@ McasmTargetMachine::createMCStreamer(raw_pwrite_stream &Out,
   return std::move(AsmStreamer);
 }
 
-// Stubs for new Pass Manager functions
-void McasmTargetMachine::registerPassBuilderCallbacks(PassBuilder &) {
-  // Stub
+namespace {
+// Run on the linked program before internalization and inlining. The bundled
+// libc has strong definitions for all these names. Match the entire ABI before
+// switching bundles so a partial or incompatible library stays intact.
+struct McasmComputeMathPass : PassInfoMixin<McasmComputeMathPass> {
+  PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
+    SmallVector<Function *, 12> Bodies;
+    for (StringRef Name : McasmABI::ComputeMath) {
+      Function *F = M.getFunction(Name);
+      unsigned Arity = Name == "powf" || Name == "fmodf" ? 2 : 1;
+      if (!F || F->isDeclaration() || !F->hasExternalLinkage() ||
+          F->getCallingConv() != CallingConv::C || F->isVarArg() ||
+          F->arg_size() != Arity || !F->getReturnType()->isFloatTy() ||
+          !llvm::all_of(F->args(), [](const Argument &A) {
+            return A.getType()->isFloatTy();
+          }))
+        return PreservedAnalyses::all();
+      Bodies.push_back(F);
+    }
+    for (Function *F : Bodies) {
+      F->deleteBody();
+      // Inferred attributes describe the software implementation.
+      F->setAttributes(AttributeList());
+    }
+    M.addModuleFlag(Module::Error, "mcasm-compute-math", 1);
+    return PreservedAnalyses::none();
+  }
+};
+} // namespace
+
+void McasmTargetMachine::registerPassBuilderCallbacks(PassBuilder &PB) {
+  PB.registerPipelineParsingCallback(
+      [](StringRef Name, ModulePassManager &MPM,
+         ArrayRef<PassBuilder::PipelineElement>) {
+        if (Name != "mcasm-compute-math")
+          return false;
+        MPM.addPass(McasmComputeMathPass());
+        return true;
+      });
 }
 
 Error McasmTargetMachine::buildCodeGenPipeline(

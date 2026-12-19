@@ -744,6 +744,13 @@ static void emitAndHelper(MCStreamer &Out, unsigned Digits) {
 }
 
 void McasmAsmPrinter::emitEndOfAsmFile(Module &M) {
+  // SelectionDAG can synthesize a libcall from an intrinsic after global
+  // DCE. Include the math bundle only if an actual reference survived.
+  if (M.getModuleFlag("mcasm-compute-math") &&
+      llvm::any_of(McasmABI::ComputeMath, [&](StringRef Name) {
+        return OutContext.lookupSymbol(Name) != nullptr;
+      }))
+    OutStreamer->emitRawText("#include \"compute_26_3/mathf.mch\"");
   for (unsigned Digits : AndHelpers)
     emitAndHelper(*OutStreamer, Digits);
   for (const InlineAsmHelperRecord &R : InlineAsmHelpers) {

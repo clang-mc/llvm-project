@@ -75,7 +75,7 @@
 // LTO-SAME: "-o" "{{.*mcasm-linked.*\.bc}}"
 // LTO: opt{{(\.exe)?}}" "{{[^"]*mcasm-linked[^"]*\.bc}}"
 // LTO-SAME: "-passes=internalize,default<O{{[0-9]}}>,globaldce"
-// LTO-SAME: "-internalize-public-api-list=main,abort,memcpy,memmove,memset,memcmp,__mc_str_begin_rt,__mc_str_append_rt"
+// LTO-SAME: "-internalize-public-api-list=main,abort,memcpy,memmove,memset,memcmp,__mc_str_begin_rt,__mc_str_append_rt,fabsf,truncf,floorf,ceilf,roundf,sqrtf,sinf,cosf,tanf,expf,powf,fmodf,logf,sqrt,sin,cos,tan,pow,exp,fmod,ceil,floor,trunc,round,log"
 // LTO-SAME: "-o" "{{.*mcasm-opt.*\.bc}}"
 // LTO: "-cc1"
 // LTO-SAME: "-triple" "mcasm"

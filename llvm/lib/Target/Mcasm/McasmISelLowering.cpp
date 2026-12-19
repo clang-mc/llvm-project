@@ -162,7 +162,8 @@ McasmTargetLowering::McasmTargetLowering(const McasmTargetMachine &TM,
   setOperationAction(ISD::FSUB, MVT::f32, Expand);
   setOperationAction(ISD::FMUL, MVT::f32, Expand);
   setOperationAction(ISD::FDIV, MVT::f32, Expand);
-  setOperationAction(ISD::FREM, MVT::f32, Expand);
+  // ExpandIRInsts otherwise synthesizes a frexp-based remainder loop.
+  setOperationAction(ISD::FREM, MVT::f32, LibCall);
   setOperationAction(ISD::FNEG, MVT::f32, Expand);
   setOperationAction(ISD::FABS, MVT::f32, Expand);
   setOperationAction(ISD::FSQRT, MVT::f32, Expand);
@@ -189,7 +190,7 @@ McasmTargetLowering::McasmTargetLowering(const McasmTargetMachine &TM,
   setOperationAction(ISD::FSUB, MVT::f64, Expand);
   setOperationAction(ISD::FMUL, MVT::f64, Expand);
   setOperationAction(ISD::FDIV, MVT::f64, Expand);
-  setOperationAction(ISD::FREM, MVT::f64, Expand);
+  setOperationAction(ISD::FREM, MVT::f64, LibCall);
   setOperationAction(ISD::FNEG, MVT::f64, Expand);
   setOperationAction(ISD::FABS, MVT::f64, Expand);
   setOperationAction(ISD::FSQRT, MVT::f64, Expand);

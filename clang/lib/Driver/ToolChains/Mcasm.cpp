@@ -20,6 +20,8 @@
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Path.h"
+#include "llvm/Support/VersionTuple.h"
+#include "llvm/TargetParser/McasmABI.h"
 
 using namespace clang::driver;
 using namespace clang::driver::toolchains;
@@ -76,6 +78,24 @@ static const char *addOptLevelArg(const Driver &D, const ArgList &Args,
 
 static unsigned getMcasmOptLevel(const Driver &D, const ArgList &Args) {
   return clang::getOptimizationLevel(Args, clang::InputKind(), D.getDiags());
+}
+
+// Only a hosted link with the matching runtime can replace libm bodies.
+// Keep automatic multi-version packs and older installations on software.
+static bool useMcasmComputeMath(const Driver &D, const ArgList &Args) {
+  llvm::StringRef Version;
+  bool NextIsVersion = false;
+  for (const Arg *A : Args.filtered(clang::options::OPT_Xclang_mc)) {
+    if (NextIsVersion)
+      Version = A->getValue();
+    NextIsVersion = llvm::StringRef(A->getValue()) == "--mc-version";
+  }
+  llvm::VersionTuple Target;
+  if (Target.tryParse(Version) || Target < llvm::VersionTuple(26, 3))
+    return false;
+  llvm::SmallString<128> Runtime(D.Dir);
+  llvm::sys::path::append(Runtime, "..", "include", "compute_26_3", "mathf.mch");
+  return llvm::sys::fs::is_regular_file(Runtime);
 }
 
 // Resolve the whole-program-LTO stdlib bitcode directory relative to clang:
@@ -268,12 +288,23 @@ void mcasm::Linker::ConstructJob(Compilation &C, const JobAction &JA,
     // default<O>: whole-program optimization across the merged module.
     // globaldce: drop the now-unreachable stdlib bodies.
     unsigned Level = getMcasmOptLevel(D, Args);
+    const char *RuntimePass =
+        LinkStdlib && useMcasmComputeMath(D, Args) ? "mcasm-compute-math," : "";
+    std::string PublicAPI = "-internalize-public-api-list=main,abort,memcpy,"
+                            "memmove,memset,memcmp,__mc_str_begin_rt,"
+                            "__mc_str_append_rt";
+    // Intrinsics such as llvm.sqrt.f32 only become calls during codegen.
+    // Their software bodies must survive if the compute bundle is absent.
+    if (LinkStdlib) {
+      for (const char *Name : llvm::McasmABI::ComputeMath)
+        PublicAPI.append(",").append(Name);
+      PublicAPI += ",logf,sqrt,sin,cos,tan,pow,exp,fmod,ceil,floor,trunc,round,log";
+    }
     ArgStringList OptArgs{
         LinkedBC.getFilename(),
-        Args.MakeArgString(Twine("-passes=internalize,default<O") +
-                           Twine(Level) + ">,globaldce"),
-        "-internalize-public-api-list=main,abort,memcpy,memmove,memset,memcmp,"
-        "__mc_str_begin_rt,__mc_str_append_rt",
+        Args.MakeArgString(Twine("-passes=") + RuntimePass +
+                           "internalize,default<O" + Twine(Level) + ">,globaldce"),
+        Args.MakeArgString(PublicAPI),
         "-o", OptimizedBC.getFilename()};
     for (const Arg *A : Args.filtered(options::OPT_mllvm)) {
       OptArgs.push_back(Args.MakeArgString(Twine("-") + A->getValue()));

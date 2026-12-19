@@ -195,6 +195,21 @@ void McasmSubtarget::initLibcallLoweringInfo(LibcallLoweringInfo &Info) const {
   Info.setLibcallImpl(RTLIB::MUL_F32, RTLIB::impl___mulsf3);
   Info.setLibcallImpl(RTLIB::DIV_F32, RTLIB::impl___divsf3);
 
+  // Clang can emit intrinsics even for ordinary calls from <math.h>.
+  // Both the software libc and the 26.3 runtime provide the same symbols.
+  Info.setLibcallImpl(RTLIB::SQRT_F32, RTLIB::impl_sqrtf);
+  Info.setLibcallImpl(RTLIB::SIN_F32, RTLIB::impl_sinf);
+  Info.setLibcallImpl(RTLIB::COS_F32, RTLIB::impl_cosf);
+  Info.setLibcallImpl(RTLIB::TAN_F32, RTLIB::impl_tanf);
+  Info.setLibcallImpl(RTLIB::POW_F32, RTLIB::impl_powf);
+  Info.setLibcallImpl(RTLIB::EXP_F32, RTLIB::impl_expf);
+  Info.setLibcallImpl(RTLIB::REM_F32, RTLIB::impl_fmodf);
+  Info.setLibcallImpl(RTLIB::CEIL_F32, RTLIB::impl_ceilf);
+  Info.setLibcallImpl(RTLIB::FLOOR_F32, RTLIB::impl_floorf);
+  Info.setLibcallImpl(RTLIB::TRUNC_F32, RTLIB::impl_truncf);
+  Info.setLibcallImpl(RTLIB::ROUND_F32, RTLIB::impl_roundf);
+  Info.setLibcallImpl(RTLIB::LOG_F32, RTLIB::impl_logf);
+
   // -----------------------------------------------------------------------
   // Soft-float library calls for f64 (double-precision)
   // -----------------------------------------------------------------------
@@ -202,6 +217,18 @@ void McasmSubtarget::initLibcallLoweringInfo(LibcallLoweringInfo &Info) const {
   Info.setLibcallImpl(RTLIB::SUB_F64, RTLIB::impl___subdf3);
   Info.setLibcallImpl(RTLIB::MUL_F64, RTLIB::impl___muldf3);
   Info.setLibcallImpl(RTLIB::DIV_F64, RTLIB::impl___divdf3);
+  Info.setLibcallImpl(RTLIB::SQRT_F64, RTLIB::impl_sqrt);
+  Info.setLibcallImpl(RTLIB::SIN_F64, RTLIB::impl_sin);
+  Info.setLibcallImpl(RTLIB::COS_F64, RTLIB::impl_cos);
+  Info.setLibcallImpl(RTLIB::TAN_F64, RTLIB::impl_tan);
+  Info.setLibcallImpl(RTLIB::POW_F64, RTLIB::impl_pow);
+  Info.setLibcallImpl(RTLIB::EXP_F64, RTLIB::impl_exp);
+  Info.setLibcallImpl(RTLIB::REM_F64, RTLIB::impl_fmod);
+  Info.setLibcallImpl(RTLIB::CEIL_F64, RTLIB::impl_ceil);
+  Info.setLibcallImpl(RTLIB::FLOOR_F64, RTLIB::impl_floor);
+  Info.setLibcallImpl(RTLIB::TRUNC_F64, RTLIB::impl_trunc);
+  Info.setLibcallImpl(RTLIB::ROUND_F64, RTLIB::impl_round);
+  Info.setLibcallImpl(RTLIB::LOG_F64, RTLIB::impl_log);
 
   // -----------------------------------------------------------------------
   // Floating-point comparisons (f32)
