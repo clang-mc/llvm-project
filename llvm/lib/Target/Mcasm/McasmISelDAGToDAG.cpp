@@ -121,6 +121,12 @@ void McasmDAGToDAGISel::Select(SDNode *N) {
     return;
   }
 
+  if (N->getOpcode() == McasmISD::COMPUTE) {
+    SmallVector<SDValue, 16> Ops(N->op_begin(), N->op_end());
+    ReplaceNode(N, CurDAG->getMachineNode(Mcasm::COMPUTE, dl, MVT::i32, Ops));
+    return;
+  }
+
   if (N->getOpcode() == McasmISD::DATA_ADDRESS) {
     SDValue Slot(CurDAG->getMachineNode(Mcasm::MOV32ri, dl, MVT::i32,
                                        N->getOperand(0)), 0);

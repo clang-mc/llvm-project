@@ -19,6 +19,8 @@ namespace driver {
 namespace tools {
 namespace mcasm {
 
+bool hasComputeTarget(const llvm::opt::ArgList &Args);
+
 void constructLLVMLinkCommand(Compilation &C, const Tool &T,
                               const JobAction &JA,
                               const InputInfoList &Inputs,

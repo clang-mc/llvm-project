@@ -85,6 +85,13 @@ def LOOKUP_NIBBLE : I<0, Pseudo, (outs GR32:$dst), (ins GR32:$index),
 let hasSideEffects = 1, mayLoad = 1, mayStore = 1, isCodeGenOnly = 1 in
 def STR_CMD : I<0, Pseudo, (outs), (ins i32imm:$cmd), "# STR_CMD", []>;
 
+// Variable operands carry the ordered expression and its register uses.
+// Inputs may safely alias the output: only the final yield writes a score.
+let hasSideEffects = 0, mayLoad = 0, mayStore = 0, isCodeGenOnly = 1,
+    isPseudo = 1 in
+def COMPUTE : I<0, Pseudo, (outs GR32:$dst), (ins variable_ops),
+                "# COMPUTE", []>;
+
 
 // MCASM NOTE: 64-bit not supported
 // // ADJCALLSTACKDOWN/UP implicitly use/def RSP because they may be expanded into

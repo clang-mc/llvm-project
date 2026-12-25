@@ -11,6 +11,7 @@
 #include "MCTargetDesc/McasmFilteredStream.h"
 #include "TargetInfo/McasmTargetInfo.h"
 #include "Mcasm.h"
+#include "McasmCompute.h"
 #include "McasmSubtarget.h"
 #include "McasmISelDAGToDAG.h"
 #include "llvm/Passes/PassBuilder.h"
@@ -85,6 +86,11 @@ public:
     if (ClassID == getRegisterClassForType(/*Vector=*/true))
       return 0;
     return BaseT::getNumberOfRegisters(ClassID);
+  }
+
+  // Keep packed byte dot products intact until the pre-legalization combine.
+  bool shouldExpandReduction(const IntrinsicInst *II) const override {
+    return !isMcasmComputeDot(II) && BaseT::shouldExpandReduction(II);
   }
 
   InstructionCost getArithmeticInstrCost(

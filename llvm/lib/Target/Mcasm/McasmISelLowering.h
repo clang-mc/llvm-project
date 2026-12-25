@@ -75,6 +75,9 @@ enum NodeType : unsigned {
   // Direct result of the 16x16 table for a single packed index.
   LOOKUP_NIBBLE,
 
+  // A pure, single-result expression selected before type legalization.
+  COMPUTE,
+
   /// Store the success of a signed score comparison as a 0/1 value.
   SETCC_SCORE,
 

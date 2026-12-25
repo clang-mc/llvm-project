@@ -16,6 +16,7 @@
 #include "TargetInfo/McasmDebug.h"
 #include "Mcasm.h"
 #include "McasmCallingConv.h"
+#include "McasmCompute.h"
 #include "McasmMachineFunctionInfo.h"
 #include "McasmSubtarget.h"
 #include "McasmTargetMachine.h"
@@ -131,6 +132,9 @@ McasmTargetLowering::McasmTargetLowering(const McasmTargetMachine &TM,
   setTargetDAGCombine(ISD::SREM);
   setTargetDAGCombine(ISD::UDIV);
   setTargetDAGCombine(ISD::UREM);
+  setTargetDAGCombine({ISD::ADD, ISD::SUB, ISD::MUL, ISD::SMAX, ISD::SMIN,
+                       ISD::UMAX, ISD::UMIN, ISD::FP_TO_SINT, ISD::FP_TO_UINT,
+                       ISD::BITCAST, ISD::VECREDUCE_ADD});
 
   // Basic arithmetic operations - legal by default for i32
   setOperationAction(ISD::ADD, MVT::i32, Legal);
@@ -1011,6 +1015,8 @@ const char *McasmTargetLowering::getTargetNodeName(unsigned Opcode) const {
     return "McasmISD::LOOKUP_AND";
   case McasmISD::LOOKUP_NIBBLE:
     return "McasmISD::LOOKUP_NIBBLE";
+  case McasmISD::COMPUTE:
+    return "McasmISD::COMPUTE";
   case McasmISD::FLOOR_DIV:
     return "McasmISD::FLOOR_DIV";
   case McasmISD::FLOOR_REM:
@@ -2525,6 +2531,11 @@ static SDValue combineMaskedBits(SDNode *N, SelectionDAG &DAG) {
 
 SDValue McasmTargetLowering::PerformDAGCombine(SDNode *N,
                                                DAGCombinerInfo &DCI) const {
+  if (DCI.isBeforeLegalize() && N->getOpcode() < ISD::BUILTIN_OP_END &&
+      N->getValueType(0) == MVT::i32)
+    if (SDValue Block = tryMcasmCompute(N, DCI.DAG))
+      return Block;
+
   // The combiner also visits target nodes such as unary address wrappers.
   // Only the registered binary ISD operations have the operand layout below.
   if (N->getOpcode() >= ISD::BUILTIN_OP_END || N->getNumOperands() != 2 ||

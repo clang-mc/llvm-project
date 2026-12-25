@@ -16,6 +16,7 @@
 #include "Arch/Sparc.h"
 #include "Arch/SystemZ.h"
 #include "Hexagon.h"
+#include "Mcasm.h"
 #include "PS4CPU.h"
 #include "ToolChains/Cuda.h"
 #include "clang/Basic/CLWarnings.h"
@@ -5461,6 +5462,10 @@ void Clang::ConstructJob(Compilation &C, const JobAction &JA,
   CmdArgs.push_back(getBaseInputName(Args, Input));
 
   if (Triple.getArch() == llvm::Triple::mcasm) {
+    if (!IsUsingLTO && tools::mcasm::hasComputeTarget(Args)) {
+      CmdArgs.push_back("-mllvm");
+      CmdArgs.push_back("-mcasm-compute-blocks");
+    }
     // -nostdlib or -ffreestanding suppresses the automatic libc header.
     if (Args.hasArg(options::OPT_nostdlib, options::OPT_ffreestanding))
       CmdArgs.push_back("-fmcasm-no-ll-libc");

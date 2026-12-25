@@ -27,6 +27,7 @@ set(sources
   McasmRegisterInfo.cpp
   McasmFrameLowering.cpp
   McasmCallingConv.cpp
+  McasmCompute.cpp
   McasmISelLowering.cpp
   McasmLowerBitOps.cpp
   McasmInlineAsmElim.cpp

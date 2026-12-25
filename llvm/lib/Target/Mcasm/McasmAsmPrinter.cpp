@@ -22,6 +22,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "McasmAsmPrinter.h"
+#include "McasmCompute.h"
 #include "llvm/TargetParser/McasmABI.h"
 #include "llvm/IR/Metadata.h"
 #include "TargetInfo/McasmDebug.h"
@@ -1028,6 +1029,10 @@ static StringRef scorePredicate(ISD::CondCode CC) {
 }
 
 void McasmAsmPrinter::emitInstruction(const MachineInstr *MI) {
+  if (MI->getOpcode() == Mcasm::COMPUTE) {
+    OutStreamer->emitRawText(formatMcasmCompute(*MI));
+    return;
+  }
   MCASM_DEBUG_LOG("DEBUG: McasmAsmPrinter::emitInstruction called, Opcode=%u\n", MI->getOpcode());
 
   if (MI->getOpcode() == Mcasm::SETCC32rri ||

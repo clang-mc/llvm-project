@@ -28,6 +28,26 @@ using namespace clang::driver::toolchains;
 using namespace clang::driver::tools;
 using namespace llvm::opt;
 
+bool mcasm::hasComputeTarget(const ArgList &Args) {
+  llvm::StringRef Version;
+  const Arg *VersionFlag = nullptr;
+  for (const Arg *A : Args.filtered(clang::options::OPT_Xclang_mc)) {
+    llvm::StringRef V = A->getValue();
+    if (VersionFlag) {
+      VersionFlag->claim();
+      A->claim();
+      Version = V;
+      VersionFlag = nullptr;
+    } else if (V.consume_front("--mc-version=")) {
+      A->claim();
+      Version = V;
+    } else if (V == "--mc-version")
+      VersionFlag = A;
+  }
+  llvm::VersionTuple Target;
+  return !Target.tryParse(Version) && Target >= llvm::VersionTuple(26, 3);
+}
+
 namespace {
 
 static std::string resolveClangMcPath(const Driver &D, const ToolChain &TC) {
@@ -83,15 +103,7 @@ static unsigned getMcasmOptLevel(const Driver &D, const ArgList &Args) {
 // Only a hosted link with the matching runtime can replace libm bodies.
 // Keep automatic multi-version packs and older installations on software.
 static bool useMcasmComputeMath(const Driver &D, const ArgList &Args) {
-  llvm::StringRef Version;
-  bool NextIsVersion = false;
-  for (const Arg *A : Args.filtered(clang::options::OPT_Xclang_mc)) {
-    if (NextIsVersion)
-      Version = A->getValue();
-    NextIsVersion = llvm::StringRef(A->getValue()) == "--mc-version";
-  }
-  llvm::VersionTuple Target;
-  if (Target.tryParse(Version) || Target < llvm::VersionTuple(26, 3))
+  if (!mcasm::hasComputeTarget(Args))
     return false;
   llvm::SmallString<128> Runtime(D.Dir);
   llvm::sys::path::append(Runtime, "..", "include", "compute_26_3", "mathf.mch");
@@ -199,7 +211,12 @@ void mcasm::Linker::ConstructJob(Compilation &C, const JobAction &JA,
 
     for (Arg *A : Args.filtered(clang::options::OPT_Xclang_mc)) {
       A->claim();
-      CmdArgs.push_back(A->getValue());
+      llvm::StringRef V = A->getValue();
+      if (V.consume_front("--mc-version=")) {
+        CmdArgs.push_back("--mc-version");
+        CmdArgs.push_back(Args.MakeArgString(V));
+      } else
+        CmdArgs.push_back(A->getValue());
     }
 
     if (!hasBuildDirOverride(Args)) {
@@ -321,6 +338,10 @@ void mcasm::Linker::ConstructJob(Compilation &C, const JobAction &JA,
         "-x",    "ir",     OptimizedBC.getFilename(), "-o",
         FinalAsm.getFilename()};
     addOptLevelArg(D, Args, BackendArgs);
+    if (mcasm::hasComputeTarget(Args)) {
+      BackendArgs.push_back("-mllvm");
+      BackendArgs.push_back("-mcasm-compute-blocks");
+    }
     // The library bodies are now in the module; suppress the bundle includes so
     // we don't redefine every library label (task §5.1). Only relevant when we
     // actually linked the stdlib bitcode; a freestanding (-nostdlib) LTO link

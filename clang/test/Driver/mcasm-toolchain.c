@@ -1,3 +1,13 @@
+// RUN: %clang --target=mcasm -O2 -S %s -Xclang-mc --mc-version -Xclang-mc 26.3 -### 2>&1 | FileCheck %s --check-prefix=BLOCKS --implicit-check-not=unused-command-line-argument
+// RUN: %clang --target=mcasm -O2 -flto %s -Xclang-mc --mc-version=26.3 -### 2>&1 | FileCheck %s --check-prefix=LTO-BLOCKS
+// RUN: %clang --target=mcasm -O2 -S %s -Xclang-mc --mc-version -Xclang-mc 1.21.4 -### 2>&1 | FileCheck %s --check-prefix=OLD-MC --implicit-check-not=unused-command-line-argument
+// BLOCKS: "-mllvm" "-mcasm-compute-blocks"
+// LTO-BLOCKS: "-x" "ir"
+// LTO-BLOCKS-SAME: "-mllvm" "-mcasm-compute-blocks"
+// LTO-BLOCKS: "--mc-version" "26.3"
+// OLD-MC: "-cc1"
+// OLD-MC-NOT: "-mcasm-compute-blocks"
+
 // RUN: %clang --target=mcasm -S %s -### 2>&1 | FileCheck %s --check-prefix=S
 // RUN: %clang --target=mcasm -c %s -### 2>&1 | FileCheck %s --check-prefix=C
 // RUN: %clang --target=mcasm %s -### 2>&1 | FileCheck %s --check-prefix=LINK
