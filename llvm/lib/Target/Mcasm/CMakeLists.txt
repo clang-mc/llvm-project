@@ -30,6 +30,7 @@ set(sources
   McasmCompute.cpp
   McasmPrepareF32.cpp
   McasmF32Registers.cpp
+  McasmSlotIV.cpp
   McasmISelLowering.cpp
   McasmLowerBitOps.cpp
   McasmInlineAsmElim.cpp

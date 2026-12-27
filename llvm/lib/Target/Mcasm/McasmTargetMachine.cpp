@@ -487,6 +487,11 @@ public:
     MCASM_DEBUG_LOG("DEBUG: McasmPassConfig::addMachineSSAOptimization called\n");
     // Promote guarded reductions while PHIs and boundary edges are intact.
     addPass(createMcasmF32AccumulatorPass());
+    // Keeping a quotient live between blocks pays off with the default
+    // global allocator. Fast allocation spills it at the preheader edge,
+    // making short loops more expensive than the original byte induction.
+    if (getOptimizeRegAlloc() && usingDefaultRegAlloc())
+      addPass(createMcasmSlotIVPass());
     TargetPassConfig::addMachineSSAOptimization();
     MCASM_DEBUG_LOG("DEBUG: McasmPassConfig::addMachineSSAOptimization completed\n");
   }

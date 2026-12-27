@@ -70,6 +70,9 @@ uint32_t getMcasmBitOverlap(const BinaryOperator &BO);
 /// Simplify bitwise operations before SelectionDAG legalization.
 Pass *createMcasmLowerBitOpsPass(CodeGenOptLevel OptLevel);
 
+/// Carry address-only word inductions in physical heap slots.
+Pass *createMcasmSlotIVPass();
+
 /// Strip inline asm register inputs that the asm template never references,
 /// removing the spurious value materialization before register allocation.
 FunctionPass *createMcasmInlineAsmElimPass();
