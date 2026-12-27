@@ -315,6 +315,7 @@ void mcasm::Linker::ConstructJob(Compilation &C, const JobAction &JA,
     if (LinkStdlib) {
       for (const char *Name : llvm::McasmABI::ComputeMath)
         PublicAPI.append(",").append(Name);
+      PublicAPI += ",fminf,fmaxf,fmin,fmax,atan2f,acosf,asinf,fmaf,fma";
       PublicAPI += ",logf,sqrt,sin,cos,tan,pow,exp,fmod,ceil,floor,trunc,round,log";
     }
     ArgStringList OptArgs{

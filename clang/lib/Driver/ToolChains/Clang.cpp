@@ -3274,6 +3274,15 @@ static void RenderFloatingPointOptions(const ToolChain &TC, const Driver &D,
     CmdArgs.push_back(Args.MakeArgString("-ffp-exception-behavior=" +
                       FPExceptionBehavior));
 
+  // Preserve constrained operations and strictfp through bitcode and LTO.
+  // Mcasm's software routines still have a fixed floating-point environment.
+  if (TC.getTriple().getArch() == llvm::Triple::mcasm &&
+      (RoundingFPMath || FPExceptionBehavior == "strict" ||
+       FPExceptionBehavior == "maytrap")) {
+    CmdArgs.push_back("-fexperimental-strict-floating-point");
+    D.Diag(diag::warn_drv_mcasm_fixed_fp_environment);
+  }
+
   if (!FPEvalMethod.empty())
     CmdArgs.push_back(Args.MakeArgString("-ffp-eval-method=" + FPEvalMethod));
 

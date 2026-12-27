@@ -9,6 +9,10 @@
 let Component = "Driver" in {
 
 def err_drv_no_such_file : Error<"no such file or directory: '%0'">;
+def warn_drv_mcasm_fixed_fp_environment : Warning<
+  "mcasm preserves constrained floating-point operations, but the runtime "
+  "uses round-to-nearest and does not support floating-point exceptions">,
+  InGroup<UnsupportedFPOpt>;
 def err_drv_mcasm_lto_no_stdlib_bitcode : Error<
   "whole-program LTO requires stdlib bitcode at '%0' (expected one or more "
   "*.bc files); none were found">;

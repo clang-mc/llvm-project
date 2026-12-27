@@ -40,29 +40,29 @@
 // S-SAME: "-triple" "mcasm"
 // S-SAME: "-S"
 // S: "-o" "{{.*\.mcasm}}"
-// S-NOT: "clang-mc"
+// S-NOT: clang-mc{{(\.exe)?}}"
 
 // C: "-cc1"
 // C-SAME: "-triple" "mcasm"
 // C-SAME: "-S"
 // C: "-o" "{{.*\.mcasm}}"
-// C-NOT: "clang-mc"
+// C-NOT: clang-mc{{(\.exe)?}}"
 
 // LINK: "-cc1"
 // LINK-SAME: "-triple" "mcasm"
 // LINK-SAME: "-S"
 // LINK: "-o" "{{.*\.mcasm}}"
-// LINK: clang-mc
+// LINK: clang-mc{{(\.exe)?}}"
 // LINK-SAME: "{{.*\.mcasm}}"
 // LINK-SAME: "--build-dir" "[[BUILDDIR:[^"]+]]"
 // LINK-SAME: "-o" "a"
 // LINK-NOT: "gcc"
 // LINK-NOT: "ld"
 
-// OUT: clang-mc
+// OUT: clang-mc{{(\.exe)?}}"
 // OUT: "-o" "demo"
 
-// XMC: clang-mc
+// XMC: clang-mc{{(\.exe)?}}"
 // XMC: "--namespace" "ns:test"
 
 // NOSTDLIB: "-fmcasm-no-ll-libc"
@@ -85,7 +85,7 @@
 // LTO-SAME: "-o" "{{.*mcasm-linked.*\.bc}}"
 // LTO: opt{{(\.exe)?}}" "{{[^"]*mcasm-linked[^"]*\.bc}}"
 // LTO-SAME: "-passes=internalize,default<O{{[0-9]}}>,globaldce"
-// LTO-SAME: "-internalize-public-api-list=main,abort,memcpy,memmove,memset,memcmp,__mc_str_begin_rt,__mc_str_append_rt,fabsf,truncf,floorf,ceilf,roundf,sqrtf,sinf,cosf,tanf,expf,powf,fmodf,logf,sqrt,sin,cos,tan,pow,exp,fmod,ceil,floor,trunc,round,log"
+// LTO-SAME: "-internalize-public-api-list=main,abort,memcpy,memmove,memset,memcmp,__mc_str_begin_rt,__mc_str_append_rt,fabsf,truncf,floorf,ceilf,roundf,sqrtf,sinf,cosf,tanf,expf,powf,fmodf,fminf,fmaxf,fmin,fmax,atan2f,acosf,asinf,fmaf,fma,logf,sqrt,sin,cos,tan,pow,exp,fmod,ceil,floor,trunc,round,log"
 // LTO-SAME: "-o" "{{.*mcasm-opt.*\.bc}}"
 // LTO: "-cc1"
 // LTO-SAME: "-triple" "mcasm"
@@ -93,15 +93,15 @@
 // LTO-SAME: "-x" "ir"
 // LTO-SAME: "{{.*mcasm-opt.*\.bc}}"
 // LTO-SAME: "-o" "{{.*mcasm-final.*\.mcasm}}"
-// LTO: clang-mc
+// LTO: clang-mc{{(\.exe)?}}"
 // LTO-SAME: "{{.*mcasm-final.*\.mcasm}}"
 // LTO-NOT: "ld"
 // LTO-NOT: "gcc"
 
-// LTO-OUT: clang-mc
+// LTO-OUT: clang-mc{{(\.exe)?}}"
 // LTO-OUT: "-o" "demo"
 
-// LTO-XMC: clang-mc
+// LTO-XMC: clang-mc{{(\.exe)?}}"
 // LTO-XMC: "--namespace" "ns:test"
 // LTO-XMC-NOT: "llvm-link" {{.*}} "--namespace"
 // LTO-XMC-NOT: "opt" {{.*}} "--namespace"
@@ -114,33 +114,33 @@
 // LTO-S-SAME: "-S"
 // LTO-S-SAME: "-x" "ir"
 // LTO-S-SAME: "-o" "{{.*\.mcasm}}"
-// LTO-S-NOT: clang-mc
+// LTO-S-NOT: clang-mc{{(\.exe)?}}"
 
 // LTO-NOSTDLIB: "-fmcasm-no-ll-libc"
 
 // THIN-ERR: error: unsupported option '{{.*}}-flto=thin' for target 'mcasm'
 
-// MCO0: "{{.*}}clang-mc
+// MCO0: clang-mc{{(\.exe)?}}"
 // MCO0-SAME: "-O0"
 
-// MCO1: "{{.*}}clang-mc
+// MCO1: clang-mc{{(\.exe)?}}"
 // MCO1-SAME: "-O1"
 
-// MCO2: "{{.*}}clang-mc
+// MCO2: clang-mc{{(\.exe)?}}"
 // MCO2-SAME: "-O2"
 
-// MCOG: "{{.*}}clang-mc
+// MCOG: clang-mc{{(\.exe)?}}"
 // MCOG-SAME: "-O1"
 // MCOG-SAME: "-g"
 
-// MCG: "{{.*}}clang-mc
+// MCG: clang-mc{{(\.exe)?}}"
 // MCG-SAME: "-g"
 
-// MCO2G: "{{.*}}clang-mc
+// MCO2G: clang-mc{{(\.exe)?}}"
 // MCO2G-SAME: "-O2"
 // MCO2G-SAME: "-g"
 
-// MCNONE: "{{.*}}clang-mc
+// MCNONE: clang-mc{{(\.exe)?}}"
 // MCNONE-NOT: "-O
 // MCNONE-NOT: "-g"
 

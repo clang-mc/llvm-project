@@ -197,10 +197,16 @@ void McasmSubtarget::initLibcallLoweringInfo(LibcallLoweringInfo &Info) const {
 
   // Clang can emit intrinsics even for ordinary calls from <math.h>.
   // Both the software libc and the 26.3 runtime provide the same symbols.
+  // Explicit FMA requires a single rounding. Ordinary fmuladd remains
+  // eligible for separate operations, including the 26.3 compute path.
+  Info.setLibcallImpl(RTLIB::FMA_F32, RTLIB::impl_fmaf);
   Info.setLibcallImpl(RTLIB::SQRT_F32, RTLIB::impl_sqrtf);
   Info.setLibcallImpl(RTLIB::SIN_F32, RTLIB::impl_sinf);
   Info.setLibcallImpl(RTLIB::COS_F32, RTLIB::impl_cosf);
   Info.setLibcallImpl(RTLIB::TAN_F32, RTLIB::impl_tanf);
+  Info.setLibcallImpl(RTLIB::ASIN_F32, RTLIB::impl_asinf);
+  Info.setLibcallImpl(RTLIB::ACOS_F32, RTLIB::impl_acosf);
+  Info.setLibcallImpl(RTLIB::ATAN2_F32, RTLIB::impl_atan2f);
   Info.setLibcallImpl(RTLIB::POW_F32, RTLIB::impl_powf);
   Info.setLibcallImpl(RTLIB::EXP_F32, RTLIB::impl_expf);
   Info.setLibcallImpl(RTLIB::REM_F32, RTLIB::impl_fmodf);
@@ -209,6 +215,10 @@ void McasmSubtarget::initLibcallLoweringInfo(LibcallLoweringInfo &Info) const {
   Info.setLibcallImpl(RTLIB::TRUNC_F32, RTLIB::impl_truncf);
   Info.setLibcallImpl(RTLIB::ROUND_F32, RTLIB::impl_roundf);
   Info.setLibcallImpl(RTLIB::LOG_F32, RTLIB::impl_logf);
+  // minnum/maxnum select the numeric argument when one input is NaN.
+  // The NaN-propagating minimum/maximum intrinsics need different helpers.
+  Info.setLibcallImpl(RTLIB::FMIN_F32, RTLIB::impl_fminf);
+  Info.setLibcallImpl(RTLIB::FMAX_F32, RTLIB::impl_fmaxf);
 
   // -----------------------------------------------------------------------
   // Soft-float library calls for f64 (double-precision)
@@ -217,6 +227,7 @@ void McasmSubtarget::initLibcallLoweringInfo(LibcallLoweringInfo &Info) const {
   Info.setLibcallImpl(RTLIB::SUB_F64, RTLIB::impl___subdf3);
   Info.setLibcallImpl(RTLIB::MUL_F64, RTLIB::impl___muldf3);
   Info.setLibcallImpl(RTLIB::DIV_F64, RTLIB::impl___divdf3);
+  Info.setLibcallImpl(RTLIB::FMA_F64, RTLIB::impl_fma);
   Info.setLibcallImpl(RTLIB::SQRT_F64, RTLIB::impl_sqrt);
   Info.setLibcallImpl(RTLIB::SIN_F64, RTLIB::impl_sin);
   Info.setLibcallImpl(RTLIB::COS_F64, RTLIB::impl_cos);
@@ -229,6 +240,8 @@ void McasmSubtarget::initLibcallLoweringInfo(LibcallLoweringInfo &Info) const {
   Info.setLibcallImpl(RTLIB::TRUNC_F64, RTLIB::impl_trunc);
   Info.setLibcallImpl(RTLIB::ROUND_F64, RTLIB::impl_round);
   Info.setLibcallImpl(RTLIB::LOG_F64, RTLIB::impl_log);
+  Info.setLibcallImpl(RTLIB::FMIN_F64, RTLIB::impl_fmin);
+  Info.setLibcallImpl(RTLIB::FMAX_F64, RTLIB::impl_fmax);
 
   // -----------------------------------------------------------------------
   // Floating-point comparisons (f32)
@@ -265,6 +278,10 @@ void McasmSubtarget::initLibcallLoweringInfo(LibcallLoweringInfo &Info) const {
   Info.setLibcallImpl(RTLIB::FPTOSINT_F64_I32, RTLIB::impl___fixdfsi);
   Info.setLibcallImpl(RTLIB::FPTOUINT_F32_I32, RTLIB::impl___fixunssfsi);
   Info.setLibcallImpl(RTLIB::FPTOUINT_F64_I32, RTLIB::impl___fixunsdfsi);
+  Info.setLibcallImpl(RTLIB::FPTOSINT_F32_I64, RTLIB::impl___fixsfdi);
+  Info.setLibcallImpl(RTLIB::FPTOSINT_F64_I64, RTLIB::impl___fixdfdi);
+  Info.setLibcallImpl(RTLIB::FPTOUINT_F32_I64, RTLIB::impl___fixunssfdi);
+  Info.setLibcallImpl(RTLIB::FPTOUINT_F64_I64, RTLIB::impl___fixunsdfdi);
 
   // -----------------------------------------------------------------------
   // Integer to FP conversions
@@ -273,6 +290,10 @@ void McasmSubtarget::initLibcallLoweringInfo(LibcallLoweringInfo &Info) const {
   Info.setLibcallImpl(RTLIB::SINTTOFP_I32_F64, RTLIB::impl___floatsidf);
   Info.setLibcallImpl(RTLIB::UINTTOFP_I32_F32, RTLIB::impl___floatunsisf);
   Info.setLibcallImpl(RTLIB::UINTTOFP_I32_F64, RTLIB::impl___floatunsidf);
+  Info.setLibcallImpl(RTLIB::SINTTOFP_I64_F32, RTLIB::impl___floatdisf);
+  Info.setLibcallImpl(RTLIB::SINTTOFP_I64_F64, RTLIB::impl___floatdidf);
+  Info.setLibcallImpl(RTLIB::UINTTOFP_I64_F32, RTLIB::impl___floatundisf);
+  Info.setLibcallImpl(RTLIB::UINTTOFP_I64_F64, RTLIB::impl___floatundidf);
 
   // -----------------------------------------------------------------------
   // Integer division and remainder (needed by soft-float helpers)
