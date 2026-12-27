@@ -437,6 +437,22 @@ bool McasmTargetMachine::addPassesToEmitFile(
   return Result;
 }
 
+namespace {
+// The streamer owns a formatted_raw_ostream. Construct the filter first so
+// that the formatted stream can still flush into it during destruction.
+struct McasmFilterOwner {
+  McasmFilteredStream Filter;
+  explicit McasmFilterOwner(raw_ostream &Out) : Filter(Out) {}
+};
+
+class McasmAsmOutput final : private McasmFilterOwner,
+                             public formatted_raw_ostream {
+public:
+  explicit McasmAsmOutput(raw_ostream &Out)
+      : McasmFilterOwner(Out), formatted_raw_ostream(Filter) {}
+};
+} // namespace
+
 bool McasmTargetMachine::addAsmPrinter(PassManagerBase &PM,
                                        raw_pwrite_stream &Out,
                                        raw_pwrite_stream *DwoOut,
@@ -521,26 +537,13 @@ McasmTargetMachine::createMCStreamer(raw_pwrite_stream &Out,
       return createStringError("Failed to create MCAsmBackend for mcasm");
     }
 
-    MCASM_DEBUG_LOG("DEBUG: Step 6 - creating McasmFilteredStream\n");
-    // Create filtered stream to remove ELF directives
-    auto FilteredOut = std::make_unique<McasmFilteredStream>(Out);
-    MCASM_DEBUG_LOG("DEBUG:   McasmFilteredStream created\n");
-
-    MCASM_DEBUG_LOG("DEBUG: Step 7 - creating formatted_raw_ostream\n");
-    auto FOut = std::make_unique<formatted_raw_ostream>(*FilteredOut);
-    MCASM_DEBUG_LOG("DEBUG:   formatted_raw_ostream created\n");
+    auto FOut = std::make_unique<McasmAsmOutput>(Out);
 
     MCASM_DEBUG_LOG("DEBUG: Step 8 - calling getTarget().createAsmStreamer()\n");
     MCStreamer *S = getTarget().createAsmStreamer(
         Context, std::move(FOut), std::move(InstPrinter), std::move(MCE),
         std::move(MAB));
     MCASM_DEBUG_LOG("DEBUG:   createAsmStreamer returned, S=%p\n", (void*)S);
-
-    // Keep FilteredOut alive by storing it in AsmStreamer's context
-    // (it will be destroyed when AsmStreamer is destroyed)
-    // IMPORTANT: FilteredOut must outlive FOut, so we need to keep it alive
-    // For now, we leak it intentionally - TODO: find a better way
-    (void)FilteredOut.release();
 
     if (!S) {
       fprintf(stderr, "ERROR: createAsmStreamer returned nullptr\n");

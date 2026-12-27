@@ -41,6 +41,7 @@ public:
 
   ~McasmFilteredStream() override {
     flush();
+    flush_line();
   }
 
   // Flush any remaining buffered content

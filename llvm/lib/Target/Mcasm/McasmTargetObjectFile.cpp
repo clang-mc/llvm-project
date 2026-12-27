@@ -12,6 +12,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "McasmTargetObjectFile.h"
+#include "llvm/IR/Constants.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/IR/Function.h"
