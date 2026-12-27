@@ -1,4 +1,4 @@
-// RUN: not %clang --target=mcasm -S -O0 %s -DUNSUPPORTED -o - 2>&1 | FileCheck %s --check-prefix=UNSUPPORTED
+// RUN: not %clang --target=mcasm -S -O0 %s -DUNSUPPORTED -o - 2>&1 | FileCheck %s --check-prefix=BADOPT
 // RUN: not %clang --target=mcasm -S -O0 %s -DLATE -o - 2>&1 | FileCheck %s --check-prefix=LATE
 
 #ifdef UNSUPPORTED
@@ -22,5 +22,5 @@ void late_option(int x) {
 }
 #endif
 
-// UNSUPPORTED: mcasm inline asm wrapper: unsupported mcasm inline asm option: $$unknown
+// BADOPT: mcasm inline asm wrapper: unsupported mcasm inline asm option: $$unknown
 // LATE: mcasm inline asm wrapper: mcasm inline asm option must appear before asm body: $$direct_args

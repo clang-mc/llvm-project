@@ -193,6 +193,13 @@ public:
     return false;
   }
 
+  /// Permit additional shrink-wrapping regions, including multi-exit loops
+  /// and paths bypassing only part of a frame region. The target must also
+  /// restore unwind state on paths that skip the prologue.
+  virtual bool enableExtendedShrinkWrapping(const MachineFunction &MF) const {
+    return false;
+  }
+
   /// Returns true if the stack slot holes in the fixed and callee-save stack
   /// area should be used when allocating other stack locations to reduce stack
   /// size.

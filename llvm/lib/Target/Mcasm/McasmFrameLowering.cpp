@@ -15,6 +15,7 @@
 #include "McasmSubtarget.h"
 #include "McasmInstrInfo.h"
 #include "McasmRegisterInfo.h"
+#include "llvm/ADT/BitVector.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
@@ -53,6 +54,28 @@ static MachineInstrBuilder &atSP(MachineInstrBuilder &MI, int64_t Disp) {
 McasmFrameLowering::McasmFrameLowering(const McasmSubtarget &STI)
     : TargetFrameLowering(TargetFrameLowering::StackGrowsDown, Align(4), 0),
       Subtarget(STI), TII(*STI.getInstrInfo()), TRI(STI.getRegisterInfo()) {}
+
+void McasmFrameLowering::getCalleeSaves(const MachineFunction &MF,
+                                        BitVector &SavedRegs) const {
+  TargetFrameLowering::getCalleeSaves(MF, SavedRegs);
+  if (MF.getFunction().hasFnAttribute(Attribute::Naked))
+    return;
+
+  // IPRA sees the definitions emitted by frame lowering. The stack pointer
+  // and the frame prefix registers are restored outside the generic CSI list.
+  SavedRegs.set(Mcasm::rsp);
+  unsigned Prefix = framePrefixSlots(MF.getFrameInfo());
+  if (Prefix)
+    SavedRegs.set(Mcasm::x15);
+  if (Prefix > 1)
+    SavedRegs.set(Mcasm::x14);
+}
+
+bool McasmFrameLowering::enableShrinkWrapping(const MachineFunction &MF) const {
+  // Keep realigned frames, dynamic alloca and the vararg save area at entry.
+  return !hasFP(MF) && !MF.getFunction().isVarArg() &&
+         !MF.getFunction().hasFnAttribute(Attribute::Naked);
+}
 
 void McasmFrameLowering::emitPrologue(MachineFunction &MF,
                                       MachineBasicBlock &MBB) const {
@@ -173,31 +196,6 @@ MachineBasicBlock::iterator McasmFrameLowering::eliminateCallFramePseudoInstr(
         .setMIFlag(Flag);
   }
   return MBB.erase(MI);
-}
-
-void McasmFrameLowering::determineCalleeSaves(MachineFunction &MF,
-                                              BitVector &SavedRegs,
-                                              RegScavenger *RS) const {
-  // TODO: Implement when we have callee-saved register support
-  // For now, use parent class default implementation
-  TargetFrameLowering::determineCalleeSaves(MF, SavedRegs, RS);
-}
-
-bool McasmFrameLowering::spillCalleeSavedRegisters(
-    MachineBasicBlock &MBB, MachineBasicBlock::iterator MI,
-    ArrayRef<CalleeSavedInfo> CSI, const TargetRegisterInfo *TRI) const {
-  // TODO: Implement when we have MOV and stack instructions
-  // For now, return false (use default spilling)
-  return false;
-}
-
-bool McasmFrameLowering::restoreCalleeSavedRegisters(
-    MachineBasicBlock &MBB, MachineBasicBlock::iterator MI,
-    MutableArrayRef<CalleeSavedInfo> CSI,
-    const TargetRegisterInfo *TRI) const {
-  // TODO: Implement when we have MOV and stack instructions
-  // For now, return false (use default restoring)
-  return false;
 }
 
 bool McasmFrameLowering::hasReservedCallFrame(const MachineFunction &MF) const {

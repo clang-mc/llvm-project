@@ -1,7 +1,4 @@
-﻿//===-- McasmTargetMachine.cpp - Minimal Mcasm TargetMachine with stubs ---===//
-//
-// MCASM NOTE: This is a minimal stub implementation with necessary stubs
-// to satisfy linker requirements without compiling problematic X86 files.
+﻿//===-- McasmTargetMachine.cpp - Mcasm target and code generation pipeline -===//
 //
 //===----------------------------------------------------------------------===//
 
@@ -12,10 +9,15 @@
 #include "TargetInfo/McasmTargetInfo.h"
 #include "Mcasm.h"
 #include "McasmCompute.h"
+#include "McasmCallingConv.h"
 #include "McasmSubtarget.h"
 #include "McasmISelDAGToDAG.h"
 #include "llvm/Passes/PassBuilder.h"
+#include "llvm/Transforms/IPO/ArgumentPromotion.h"
+#include "llvm/Support/CommandLine.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/PassManager.h"
+#include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Support/Error.h"
 #include "llvm/TargetParser/McasmABI.h"
 #include "llvm/Support/raw_ostream.h"
@@ -60,6 +62,32 @@ class McasmTTIImpl : public BasicTTIImplBase<McasmTTIImpl> {
   const McasmSubtarget *ST;
   const McasmTargetLowering *TLI;
   bool Specialize;
+  unsigned ArgLimit;
+
+  static bool isArgWord(Type *Ty) {
+    return Ty->isPointerTy() || Ty->isFloatTy() ||
+           (Ty->isIntegerTy() && Ty->getIntegerBitWidth() <= 32);
+  }
+
+  // ArgumentPromotion counts IR arguments, including explicit sret. Each
+  // existing wide scalar occupies one extra word of the register bank. Do
+  // not guess how aggregates or implicit return buffers will be lowered.
+  static unsigned getArgLimit(const Function &F) {
+    auto *Ret = F.getReturnType();
+    if (!Ret->isVoidTy() && !isArgWord(Ret) && !Ret->isDoubleTy() &&
+        !Ret->isIntegerTy(64))
+      return 0;
+    unsigned Limit = getMcasmNumArgRegs();
+    for (const Argument &A : F.args()) {
+      auto *Ty = A.getType();
+      if (isArgWord(Ty))
+        continue;
+      if (!Limit || (!Ty->isIntegerTy(64) && !Ty->isDoubleTy()))
+        return 0;
+      --Limit;
+    }
+    return Limit;
+  }
 
   // A shared helper has a fixed argument/result cost plus approximately
   // fourteen scoreboard and macro commands per active base-16 digit.
@@ -77,7 +105,59 @@ public:
   explicit McasmTTIImpl(const McasmTargetMachine *TM, const Function &F)
       : BaseT(TM, F.getDataLayout()), ST(TM->getSubtargetImpl(F)),
         TLI(ST->getTargetLowering()),
-        Specialize(specializeMcasmLookups(F, TM->getOptLevel())) {}
+        Specialize(specializeMcasmLookups(F, TM->getOptLevel())),
+        ArgLimit(getArgLimit(F)) {}
+
+  // SimplifyCFG may speculate one expensive operation to expose more IR
+  // optimizations. Price scalar floating-point arithmetic at least as high
+  // as a libcall for that decision. The native path still has guards and an
+  // ABI boundary. Bitcasts, sign changes and plain selects are cheap.
+  InstructionCost getInstructionCost(const User *U,
+                                     ArrayRef<const Value *> Args,
+                                     TTI::TargetCostKind Kind) const override {
+    InstructionCost Cost = BaseT::getInstructionCost(U, Args, Kind);
+    const auto *I = dyn_cast<Instruction>(U);
+    if (Kind != TTI::TCK_SizeAndLatency || !I || Cost >= TTI::TCC_Expensive)
+      return Cost;
+
+    auto IsFP = [](Type *Ty) { return Ty->isFloatTy() || Ty->isDoubleTy(); };
+    if ((I->isBinaryOp() || isa<FCmpInst>(I)) &&
+        IsFP(I->getOperand(0)->getType()))
+      return TTI::TCC_Expensive;
+    if (isa<CastInst>(I) && !isa<BitCastInst>(I) &&
+        (IsFP(I->getType()) || IsFP(I->getOperand(0)->getType())))
+      return TTI::TCC_Expensive;
+    if (auto *II = dyn_cast<IntrinsicInst>(I); II && IsFP(II->getType())) {
+      switch (II->getIntrinsicID()) {
+      case Intrinsic::fma:
+      case Intrinsic::fmuladd:
+      case Intrinsic::sqrt:
+      case Intrinsic::sin:
+      case Intrinsic::cos:
+      case Intrinsic::pow:
+      case Intrinsic::exp:
+      case Intrinsic::log:
+      case Intrinsic::floor:
+      case Intrinsic::ceil:
+      case Intrinsic::trunc:
+      case Intrinsic::round:
+      case Intrinsic::minnum:
+      case Intrinsic::maxnum:
+        return TTI::TCC_Expensive;
+      }
+    }
+    return Cost;
+  }
+
+  unsigned getMaxNumArgs() const override { return ArgLimit; }
+
+  bool areTypesABICompatible(const Function *Caller, const Function *Callee,
+                             ArrayRef<Type *> Types) const override {
+    // Charge each *new* field one word. A promoted i64 would otherwise be
+    // counted once by ArgumentPromotion but occupy a pair of registers.
+    return llvm::all_of(Types, isArgWord) &&
+           BaseT::areTypesABICompatible(Caller, Callee, Types);
+  }
 
   // The generic TTI assumes eight vector registers. Mcasm only has
   // scalar scores, so SLP cannot amortize an expensive scalar operation
@@ -85,7 +165,7 @@ public:
   unsigned getNumberOfRegisters(unsigned ClassID) const override {
     if (ClassID == getRegisterClassForType(/*Vector=*/true))
       return 0;
-    return BaseT::getNumberOfRegisters(ClassID);
+    return Mcasm::GR32_NOSPRegClass.getNumRegs();
   }
 
   // Keep packed byte dot products intact until the pre-legalization combine.
@@ -300,13 +380,46 @@ ScheduleDAGInstrs *McasmTargetMachine::createPostMachineScheduler(
 }
 
 namespace {
+// A shared return PHI can tie the entry's result to a callee-saved register
+// that is live across the entire loop. Pre-RA tail duplication intentionally
+// skips returns. Let the entry edge return its own value instead, before
+// coalescing commits to that register. LLVM still owns frame placement.
+class McasmPrepareReturns final : public FunctionPass {
+  static char ID;
+
+public:
+  McasmPrepareReturns() : FunctionPass(ID) {}
+  StringRef getPassName() const override { return "Mcasm prepare early returns"; }
+  bool runOnFunction(Function &F) override {
+    if (skipFunction(F) || F.hasOptSize())
+      return false;
+    auto *Entry = &F.getEntryBlock();
+    auto *Br = dyn_cast<BranchInst>(Entry->getTerminator());
+    if (!Br || !Br->isConditional() ||
+        Br->getSuccessor(0) == Br->getSuccessor(1))
+      return false;
+    for (BasicBlock *Exit : successors(Entry)) {
+      auto *Ret = dyn_cast<ReturnInst>(Exit->getTerminator());
+      if (!Ret || Exit->getFirstNonPHIOrDbg() != Ret->getIterator() ||
+          Exit->getSinglePredecessor())
+        continue;
+      auto *Phi = dyn_cast_or_null<PHINode>(Ret->getReturnValue());
+      if (!Phi || Phi->getParent() != Exit || !Phi->hasOneUse())
+        continue;
+      BasicBlock *Early = SplitEdge(Entry, Exit);
+      FoldReturnIntoUncondBranch(Ret, Exit, Early);
+      return true;
+    }
+    return false;
+  }
+};
+char McasmPrepareReturns::ID = 0;
+
 class McasmPassConfig : public TargetPassConfig {
 public:
   McasmPassConfig(McasmTargetMachine &TM, PassManagerBase &PM)
     : TargetPassConfig(TM, PM) {
     MCASM_DEBUG_LOG("DEBUG: McasmPassConfig constructor\n");
-    disablePass(&BranchFolderPassID);
-    MCASM_DEBUG_LOG("DEBUG: BranchFolderPass disabled\n");
   }
 
   McasmTargetMachine &getMcasmTargetMachine() const {
@@ -333,14 +446,12 @@ public:
     MCASM_DEBUG_LOG("DEBUG: McasmPassConfig::addIRPasses completed\n");
   }
 
-  void addISelPrepare() override {
-    MCASM_DEBUG_LOG("DEBUG: McasmPassConfig::addISelPrepare called\n");
-
-    // Keep default ISel preparation first.
-    TargetPassConfig::addISelPrepare();
-
-    MCASM_DEBUG_LOG("DEBUG: McasmPassConfig::addISelPrepare completed\n");
-    return;
+  bool addPreISel() override {
+    // Finish IR changes before the generic stack protector and verifier.
+    addPass(createMcasmPrepareF32Pass(getOptLevel()));
+    if (getOptLevel() != CodeGenOptLevel::None)
+      addPass(new McasmPrepareReturns());
+    return false;
   }
 
   bool addIRTranslator() override {
@@ -374,6 +485,8 @@ public:
 
   void addMachineSSAOptimization() override {
     MCASM_DEBUG_LOG("DEBUG: McasmPassConfig::addMachineSSAOptimization called\n");
+    // Promote guarded reductions while PHIs and boundary edges are intact.
+    addPass(createMcasmF32AccumulatorPass());
     TargetPassConfig::addMachineSSAOptimization();
     MCASM_DEBUG_LOG("DEBUG: McasmPassConfig::addMachineSSAOptimization completed\n");
   }
@@ -390,6 +503,7 @@ public:
   void addPostRegAlloc() override {
     MCASM_DEBUG_LOG("DEBUG: McasmPassConfig::addPostRegAlloc called\n");
     TargetPassConfig::addPostRegAlloc();
+    addPass(createMcasmExpandF32SpillsPass());
     MCASM_DEBUG_LOG("DEBUG: McasmPassConfig::addPostRegAlloc completed\n");
   }
 
@@ -397,13 +511,6 @@ public:
     MCASM_DEBUG_LOG("DEBUG: McasmPassConfig::addPreSched2 called\n");
     TargetPassConfig::addPreSched2();
     MCASM_DEBUG_LOG("DEBUG: McasmPassConfig::addPreSched2 completed\n");
-  }
-
-  void addBlockPlacement() override {
-    // Skip generic machine block placement for now.
-    // The current mcasm branch lowering can produce CFG patterns that trigger
-    // assertions in the generic placer.
-    MCASM_DEBUG_LOG("DEBUG: McasmPassConfig::addBlockPlacement skipped\n");
   }
 
   void addPreEmitPass() override {
@@ -597,7 +704,33 @@ struct McasmComputeMathPass : PassInfoMixin<McasmComputeMathPass> {
 };
 } // namespace
 
+namespace {
+cl::opt<bool> PromoteByVal("mcasm-promote-byval", cl::Hidden, cl::init(true),
+                          cl::desc("Promote small internal Mcasm byval arguments"));
+
+struct McasmPromoteByVal : PassInfoMixin<McasmPromoteByVal> {
+  PreservedAnalyses run(LazyCallGraph::SCC &C, CGSCCAnalysisManager &AM,
+                        LazyCallGraph &CG, CGSCCUpdateResult &UR) {
+    // Avoid applying a second, unrestricted IPO transform to unrelated
+    // pointer-based code. LLVM checks all call sites and escape conditions.
+    if (C.size() == 1) {
+      const Function &F = C.begin()->getFunction();
+      if (F.hasLocalLinkage() && !F.hasOptSize() &&
+          llvm::any_of(F.args(), [](const Argument &A) { return A.hasByValAttr(); }))
+        return ArgumentPromotionPass(4).run(C, AM, CG, UR);
+    }
+    return PreservedAnalyses::all();
+  }
+};
+} // namespace
+
 void McasmTargetMachine::registerPassBuilderCallbacks(PassBuilder &PB) {
+  PB.registerCGSCCOptimizerLateEPCallback(
+      [](CGSCCPassManager &PM, OptimizationLevel Level) {
+        if (PromoteByVal && (Level == OptimizationLevel::O2 ||
+                            Level == OptimizationLevel::O3))
+          PM.addPass(McasmPromoteByVal());
+      });
   PB.registerPipelineParsingCallback(
       [](StringRef Name, ModulePassManager &MPM,
          ArrayRef<PassBuilder::PipelineElement>) {

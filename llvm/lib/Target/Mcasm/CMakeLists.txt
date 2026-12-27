@@ -28,6 +28,8 @@ set(sources
   McasmFrameLowering.cpp
   McasmCallingConv.cpp
   McasmCompute.cpp
+  McasmPrepareF32.cpp
+  McasmF32Registers.cpp
   McasmISelLowering.cpp
   McasmLowerBitOps.cpp
   McasmInlineAsmElim.cpp
@@ -51,6 +53,7 @@ add_llvm_target(McasmCodeGen ${sources}
   GlobalISel
   IRPrinter
   Instrumentation
+  IPO
   MC
   ObjCARC
   ProfileData

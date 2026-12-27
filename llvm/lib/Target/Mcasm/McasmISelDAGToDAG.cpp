@@ -121,6 +121,13 @@ void McasmDAGToDAGISel::Select(SDNode *N) {
     return;
   }
 
+  if (N->getOpcode() == McasmISD::COMPUTE_F32) {
+    SmallVector<SDValue, 16> Ops(N->op_begin(), N->op_end());
+    ReplaceNode(N, CurDAG->getMachineNode(Mcasm::COMPUTE_F32, dl, MVT::i32,
+                                          MVT::f32, Ops));
+    return;
+  }
+
   if (N->getOpcode() == McasmISD::COMPUTE) {
     SmallVector<SDValue, 16> Ops(N->op_begin(), N->op_end());
     ReplaceNode(N, CurDAG->getMachineNode(Mcasm::COMPUTE, dl, MVT::i32, Ops));
@@ -187,6 +194,36 @@ void McasmDAGToDAGISel::Select(SDNode *N) {
     SDNode *Res = CurDAG->getMachineNode(Opcode, DL, MVT::i32,
                                          {N->getOperand(0), RHS, CCVal});
     ReplaceNode(N, Res);
+    return;
+  }
+
+  if (N->getOpcode() == McasmISD::SELECT_SCORE) {
+    SDLoc DL(N);
+    SDValue Src = N->getOperand(1);
+    SDValue RHS = N->getOperand(3);
+    auto asImm = [&](SDValue &V) {
+      auto *C = dyn_cast<ConstantSDNode>(V);
+      if (!C)
+        return false;
+      V = CurDAG->getTargetConstant(C->getAPIntValue(), DL, MVT::i32);
+      return true;
+    };
+    bool ImmSrc = asImm(Src);
+    unsigned Opcode = asImm(RHS) ? (ImmSrc ? Mcasm::CMOV32ii : Mcasm::CMOV32ir)
+                                 : (ImmSrc ? Mcasm::CMOV32ri : Mcasm::CMOV32rr);
+    ISD::CondCode CC = cast<CondCodeSDNode>(N->getOperand(4))->get();
+    SDValue CCVal = CurDAG->getTargetConstant(CC, DL, MVT::i64);
+    SmallVector<SDValue, 16> Ops{N->getOperand(0), Src, N->getOperand(2),
+                                 RHS, CCVal};
+    for (unsigned I = 5; I < N->getNumOperands(); I += 3) {
+      SDValue Bound = N->getOperand(I + 1);
+      asImm(Bound);
+      Ops.push_back(N->getOperand(I));
+      Ops.push_back(Bound);
+      auto Cond = cast<CondCodeSDNode>(N->getOperand(I + 2))->get();
+      Ops.push_back(CurDAG->getTargetConstant(Cond, DL, MVT::i32));
+    }
+    ReplaceNode(N, CurDAG->getMachineNode(Opcode, DL, MVT::i32, Ops));
     return;
   }
 

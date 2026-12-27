@@ -1028,8 +1028,32 @@ static StringRef scorePredicate(ISD::CondCode CC) {
   }
 }
 
+static std::string scoreCondition(const MachineInstr &MI, unsigned First) {
+  auto LHS = McasmInstPrinter::getRegisterName(MI.getOperand(First).getReg());
+  const MachineOperand &RHS = MI.getOperand(First + 1);
+  auto CC = static_cast<ISD::CondCode>(MI.getOperand(First + 2).getImm());
+  bool Negate = CC == ISD::SETNE;
+  std::string Predicate;
+  if (RHS.isImm()) {
+    // Invert inclusive ranges for strict comparisons so neither endpoint
+    // needs arithmetic at INT_MIN or INT_MAX.
+    bool Lower = CC == ISD::SETGE || CC == ISD::SETLT;
+    bool Upper = CC == ISD::SETLE || CC == ISD::SETGT;
+    Negate |= CC == ISD::SETLT || CC == ISD::SETGT;
+    Predicate = (Twine("matches ") + (Upper ? ".." : "") +
+                 Twine(int32_t(RHS.getImm())) + (Lower ? ".." : "")).str();
+  } else {
+    auto Reg = McasmInstPrinter::getRegisterName(RHS.getReg());
+    Predicate = (scorePredicate(CC) + " " + Reg + " vm_regs").str();
+  }
+  return (Twine(Negate ? "unless" : "if") + " score " + LHS + " vm_regs " +
+          Predicate).str();
+}
+
 void McasmAsmPrinter::emitInstruction(const MachineInstr *MI) {
-  if (MI->getOpcode() == Mcasm::COMPUTE) {
+  if (MI->getOpcode() == Mcasm::COMPUTE ||
+      MI->getOpcode() == Mcasm::COMPUTE_F32 ||
+      MI->getOpcode() == Mcasm::COMPUTE_NATIVE) {
     OutStreamer->emitRawText(formatMcasmCompute(*MI));
     return;
   }
@@ -1037,28 +1061,36 @@ void McasmAsmPrinter::emitInstruction(const MachineInstr *MI) {
 
   if (MI->getOpcode() == Mcasm::SETCC32rri ||
       MI->getOpcode() == Mcasm::SETCC32rii) {
-    auto Reg = [&](unsigned I) {
-      return McasmInstPrinter::getRegisterName(MI->getOperand(I).getReg());
-    };
-    auto CC = static_cast<ISD::CondCode>(MI->getOperand(3).getImm());
-    bool Negate = CC == ISD::SETNE;
-    std::string Predicate;
-    if (MI->getOperand(2).isImm()) {
-      // Invert inclusive ranges for strict comparisons so neither endpoint
-      // needs arithmetic at INT_MIN or INT_MAX.
-      bool Lower = CC == ISD::SETGE || CC == ISD::SETLT;
-      bool Upper = CC == ISD::SETLE || CC == ISD::SETGT;
-      Negate |= CC == ISD::SETLT || CC == ISD::SETGT;
-      Predicate = (Twine("matches ") + (Upper ? ".." : "") +
-                   Twine(int32_t(MI->getOperand(2).getImm())) +
-                   (Lower ? ".." : "")).str();
-    } else {
-      Predicate = (scorePredicate(CC) + " " + Reg(2) + " vm_regs").str();
-    }
+    auto Dst = McasmInstPrinter::getRegisterName(MI->getOperand(0).getReg());
     OutStreamer->emitRawText(
-        Twine("\tinline execute store success score ") + Reg(0) + " vm_regs " +
-        (Negate ? "unless" : "if") + " score " + Reg(1) + " vm_regs " +
-        Predicate);
+        Twine("\tinline execute store success score ") + Dst + " vm_regs " +
+        scoreCondition(*MI, 1));
+    return;
+  }
+
+  if (MI->getOpcode() == Mcasm::CMOV32rr ||
+      MI->getOpcode() == Mcasm::CMOV32ri ||
+      MI->getOpcode() == Mcasm::CMOV32ir ||
+      MI->getOpcode() == Mcasm::CMOV32ii) {
+    Register DstReg = MI->getOperand(0).getReg();
+    assert(DstReg == MI->getOperand(1).getReg() && "expected tied fallback");
+    auto Dst = McasmInstPrinter::getRegisterName(DstReg);
+    const MachineOperand &Src = MI->getOperand(2);
+    std::string Write;
+    if (Src.isImm()) {
+      Write = (Twine("set ") + Dst + " vm_regs " +
+               Twine(int32_t(Src.getImm()))).str();
+    } else {
+      if (Src.getReg() == DstReg)
+        return;
+      auto Reg = McasmInstPrinter::getRegisterName(Src.getReg());
+      Write =
+          (Twine("operation ") + Dst + " vm_regs = " + Reg + " vm_regs").str();
+    }
+    std::string Cmd = "\tinline execute";
+    for (unsigned I = 3; I < MI->getNumExplicitOperands(); I += 3)
+      Cmd += " " + scoreCondition(*MI, I);
+    OutStreamer->emitRawText(Cmd + " run scoreboard players " + Write);
     return;
   }
 

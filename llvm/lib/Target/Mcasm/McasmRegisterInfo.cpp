@@ -53,6 +53,29 @@ McasmRegisterInfo::getCalleeSavedRegs(const MachineFunction *MF) const {
   return CSR_Mcasm_32_SaveList;
 }
 
+const uint32_t *
+McasmRegisterInfo::getCallPreservedMask(const MachineFunction &,
+                                        CallingConv::ID) const {
+  return CSR_Mcasm_32_RegMask;
+}
+
+ArrayRef<MCPhysReg>
+McasmRegisterInfo::getIntraCallClobberedRegs(const MachineFunction *MF) const {
+  // The assembler can substitute a version-specific runtime body for an
+  // external symbol. Inline commands may also execute opaque VM operations.
+  if (MF->getFunction().hasLocalLinkage() && !MF->hasInlineAsm())
+    return {};
+  static const auto Volatile = [] {
+    SmallVector<MCPhysReg> Regs;
+    for (auto *RC : {&Mcasm::GR32_NOSPRegClass, &Mcasm::FPR32RegClass})
+      for (MCPhysReg R : RC->getRegisters())
+        if (MachineOperand::clobbersPhysReg(CSR_Mcasm_32_RegMask, R))
+          Regs.push_back(R);
+    return Regs;
+  }();
+  return Volatile;
+}
+
 BitVector
 McasmRegisterInfo::getReservedRegs(const MachineFunction &MF) const {
   BitVector Reserved(getNumRegs());

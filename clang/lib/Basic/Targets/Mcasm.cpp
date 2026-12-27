@@ -43,7 +43,9 @@ const char *const McasmTargetInfo::GCCRegNames[] = {
     // Special registers
     "rsp", "rax", "shp", "sbp",
     // Reserved registers (not allocatable)
-    "s0",  "s1",  "s2",  "s3",  "s4"
+    "s0",  "s1",  "s2",  "s3",  "s4",
+    // Native compute scratch registers can be named in clobber lists.
+    "f0",  "f1",  "f2",  "f3",  "f4",  "f5",  "f6",  "f7"
 };
 
 ArrayRef<const char *> McasmTargetInfo::getGCCRegNames() const {

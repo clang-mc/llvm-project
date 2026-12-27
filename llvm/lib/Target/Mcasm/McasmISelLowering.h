@@ -77,9 +77,12 @@ enum NodeType : unsigned {
 
   // A pure, single-result expression selected before type legalization.
   COMPUTE,
+  COMPUTE_F32,
 
   /// Store the success of a signed score comparison as a 0/1 value.
   SETCC_SCORE,
+  /// Overwrite the fallback value only if the signed score test succeeds.
+  SELECT_SCORE,
 
   // Terminal accesses to physical VM slots. Never legalize them as C loads.
   DATA_ADDRESS,
@@ -156,8 +159,13 @@ public:
       TargetLowering::CallLoweringInfo &CLI,
       const SmallVectorImpl<CCValAssign> &ArgLocs, CCState &CCInfo) const;
 
-  /// Prevent LLVM from transforming division to shift
-  /// mcasm does not support shift operations
+  void computeKnownBitsForTargetNode(SDValue Op, KnownBits &Known,
+                                     const APInt &DemandedElts,
+                                     const SelectionDAG &DAG,
+                                     unsigned Depth = 0) const override;
+
+  /// Scoreboard division is native. Shifts may require a sign correction
+  /// or a helper call, so keep the original operation when possible.
   bool shouldAvoidTransformToShift(EVT VT, unsigned Amount) const override {
     return true;
   }

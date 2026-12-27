@@ -19,6 +19,9 @@
 
 namespace llvm {
 
+// The optimizer and the calling convention share the same register budget.
+unsigned getMcasmNumArgRegs();
+
 // Return value calling convention
 // Based on RISC-V's approach for 32-bit architecture
 bool RetCC_Mcasm(unsigned ValNo, MVT ValVT, MVT LocVT,

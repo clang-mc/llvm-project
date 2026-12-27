@@ -88,9 +88,41 @@ def STR_CMD : I<0, Pseudo, (outs), (ins i32imm:$cmd), "# STR_CMD", []>;
 // Variable operands carry the ordered expression and its register uses.
 // Inputs may safely alias the output: only the final yield writes a score.
 let hasSideEffects = 0, mayLoad = 0, mayStore = 0, isCodeGenOnly = 1,
-    isPseudo = 1 in
+    isPseudo = 1 in {
 def COMPUTE : I<0, Pseudo, (outs GR32:$dst), (ins variable_ops),
                 "# COMPUTE", []>;
+// Keep compute and its bit encoding together. The FPR is an explicit
+// scratch def: allocation sees it, but no FPR value crosses the boundary.
+def COMPUTE_F32 : I<0, Pseudo, (outs GR32:$dst, FPR32:$tmp), (ins variable_ops),
+                    "# COMPUTE_F32", []>;
+// An explicitly allocated f32 result can remain live on a guarded backedge.
+def COMPUTE_NATIVE : I<0, Pseudo, (outs FPR32:$dst), (ins variable_ops),
+                       "# COMPUTE_NATIVE", []>;
+}
+
+let hasSideEffects = 0, mayLoad = 0, mayStore = 0, isCodeGenOnly = 1 in {
+def FMOV32rz : I<0, Pseudo, (outs FPR32:$dst), (ins),
+                 "fmov\t$dst, 0f", []> {
+  let isReMaterializable = 1;
+}
+def FMOV32rr : I<0, Pseudo, (outs FPR32:$dst), (ins FPR32:$src),
+                 "fmov\t$dst, $src", []> {
+  let isMoveReg = 1;
+}
+def FENC32rr : I<0, Pseudo, (outs GR32:$dst), (ins FPR32:$src),
+                 "fenc\t$dst, $src", []>;
+def FDEC32rr : I<0, Pseudo, (outs FPR32:$dst), (ins GR32:$src),
+                 "fdec\t$dst, $src", []>;
+}
+
+let hasSideEffects = 0, isPseudo = 1, isCodeGenOnly = 1 in {
+let mayLoad = 1, mayStore = 0 in
+def FRELOAD32 : I<0, Pseudo, (outs FPR32:$dst), (ins i32mem:$src),
+                  "# FRELOAD32", []>;
+let mayLoad = 0, mayStore = 1 in
+def FSPILL32 : I<0, Pseudo, (outs), (ins i32mem:$dst, FPR32:$src),
+                 "# FSPILL32", []>;
+}
 
 
 // MCASM NOTE: 64-bit not supported

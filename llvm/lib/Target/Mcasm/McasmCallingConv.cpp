@@ -28,6 +28,8 @@ static const MCPhysReg ArgGPRs[] = {
     Mcasm::r0, Mcasm::r1, Mcasm::r2, Mcasm::r3,
     Mcasm::r4, Mcasm::r5, Mcasm::r6, Mcasm::r7};
 
+unsigned llvm::getMcasmNumArgRegs() { return std::size(ArgGPRs); }
+
 // Pass a 2*32-bit argument (i64) that has been split into two 32-bit values
 // through registers or the stack as necessary.
 // Based on RISC-V's CC_RISCVAssign2XLen.

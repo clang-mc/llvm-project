@@ -1,0 +1,36 @@
+# RUN: llc -mtriple=mcasm -verify-machineinstrs -run-pass=postrapseudos %s -o - | FileCheck %s --check-prefix=EXPAND
+# RUN: llc -mtriple=mcasm -verify-machineinstrs -run-pass=postrapseudos,machine-cp -mcp-use-is-copy-instr %s -o - | FileCheck %s --check-prefix=PROP
+# RUN: llc -mtriple=mcasm -verify-machineinstrs -run-pass=dead-mi-elimination %s -o - | FileCheck %s --check-prefix=DCE
+
+# Preserve both operand flags when expanding a physical COPY.
+# EXPAND-LABEL: name: plain_copy
+# EXPAND: renamable $r1 = MOV32rr renamable $r0
+# EXPAND-NEXT: $rax = MOV32rr killed renamable $r1
+# PROP-LABEL: name: plain_copy
+# PROP-NOT: $r1 = MOV32rr
+# PROP: $rax = MOV32rr {{.*}}$r0
+---
+name: plain_copy
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $r0
+    renamable $r1 = COPY renamable $r0
+    $rax = COPY killed renamable $r1
+    RET $rax
+...
+
+# The target move has no hidden side effects.
+# DCE-LABEL: name: unused_move
+# DCE-NOT: $t1 = MOV32rr
+# DCE: $rax = MOV32rr $r0
+---
+name: unused_move
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $r0
+    dead $t1 = MOV32rr $r0
+    $rax = MOV32rr $r0
+    RET $rax
+...

@@ -43,13 +43,18 @@ def UPDATE_SLOT_IMM : Pseudo<(outs), (ins GR32:$slot, GR32:$value,
 // The pattern [(set GR32:$dst, GR32:$src)] is too generic and would match ADD/SUB nodes
 def MOV32rr : I<0x89, MRMDestReg, (outs GR32:$dst), (ins GR32:$src),
                 "mov\t$dst, $src",
-                []>;
+                []> {
+  let hasSideEffects = 0;
+  let isMoveReg = 1;
+  let isAsCheapAsAMove = 1;
+}
 
 // MOV - Immediate to Register
 // AddedComplexity = 10 to prioritize over MOV32rr for constant operands
 def MOV32ri : Ii32<0xB8, AddRegFrm, (outs GR32:$dst), (ins i32imm:$src),
                    "mov\t$dst, $src",
                    [(set GR32:$dst, imm:$src)]> {
+  let isMoveImm = 1;
   let isReMaterializable = 1;
   let isAsCheapAsAMove = 1;
   let AddedComplexity = 10;
@@ -58,7 +63,10 @@ def MOV32ri : Ii32<0xB8, AddRegFrm, (outs GR32:$dst), (ins i32imm:$src),
 // MOV - Memory to Register (Load)
 def MOV32rm : I<0x8B, MRMSrcMem, (outs GR32:$dst), (ins i32mem:$src),
                 "mov\t$dst, $src",
-                [(set GR32:$dst, (load addr:$src))]>;
+                [(set GR32:$dst, (load addr:$src))]> {
+  // Only immutable incoming stack words qualify. See McasmInstrInfo.
+  let isReMaterializable = 1;
+}
 
 // MOV - Register to Memory (Store)
 def MOV32mr : I<0x89, MRMDestMem, (outs), (ins i32mem:$dst, GR32:$src),
@@ -184,16 +192,12 @@ let isBarrier = 1, isBranch = 1, isTerminator = 1 in {
 // From clang-mc.wiki: Direct call to known label
 // isPseudo=0 so AsmPrinter doesn't skip it
 let isCall = 1, isPseudo = 0, isCodeGenOnly = 0,
-    Defs = [r0, r1, r2, r3, r4, r5, r6, r7,
-            t0, t1, t2, t3, t4, t5, t6, t7, rax],
     Uses = [rsp] in
 def PseudoCALL : Pseudo<(outs), (ins bare_symbol:$dst),
                         [(Mcasmcall tglobaladdr:$dst)],
                         "call\t$dst">;
 
 let isCall = 1, isPseudo = 0, isCodeGenOnly = 0,
-    Defs = [r0, r1, r2, r3, r4, r5, r6, r7,
-            t0, t1, t2, t3, t4, t5, t6, t7, rax],
     Uses = [rsp] in
 def PseudoCALL_extern : Pseudo<(outs), (ins bare_symbol:$dst),
                                [(Mcasmcall texternalsym:$dst)],
@@ -269,8 +273,6 @@ def MOVD32mi : Ii32<0xC8, MRM0m, (outs), (ins i32mem:$dst, i32imm:$src),
 
 // CALLD register
 let isCall = 1,
-    Defs = [r0, r1, r2, r3, r4, r5, r6, r7,
-            t0, t1, t2, t3, t4, t5, t6, t7, rax],
     Uses = [rsp] in {
   def CALLD32r : I<0xFF, MRM2r, (outs), (ins GR32:$dst),
                    "calld\t$dst",
@@ -279,8 +281,6 @@ let isCall = 1,
 
 // CALLD memory
 let isCall = 1,
-    Defs = [r0, r1, r2, r3, r4, r5, r6, r7,
-            t0, t1, t2, t3, t4, t5, t6, t7, rax],
     Uses = [rsp] in {
   def CALLD32m : I<0xFF, MRM2m, (outs), (ins i32mem:$dst),
                    "calld\t$dst",
@@ -372,6 +372,25 @@ let isBranch = 1, isTerminator = 1 in {
 //===----------------------------------------------------------------------===//
 // Conditional Branch Patterns - Map BR_CC to Jcc instructions
 //===----------------------------------------------------------------------===//
+
+// The scoreboard can test a signed range directly. Do not materialize
+// a constant in a live register merely to branch on it. The literal-zero
+// patterns below remain more specific than a general i32 immediate.
+class McasmBranchImm<bits<8> Opc, string Mnemonic, CondCode Cond>
+    : Ii32<Opc, MRMDestReg, (outs),
+           (ins GR32:$src1, i32imm:$src2, brtarget32:$dst),
+           !strconcat(Mnemonic, "\t$src1, $src2, $dst"),
+           [(Mcasmbrcc GR32:$src1, (i32 imm:$src2), Cond, bb:$dst)]> {
+  let isBranch = 1;
+  let isTerminator = 1;
+}
+
+def JE32ri  : McasmBranchImm<0x74, "je",  SETEQ>;
+def JNE32ri : McasmBranchImm<0x75, "jne", SETNE>;
+def JG32ri  : McasmBranchImm<0x7F, "jg",  SETGT>;
+def JGE32ri : McasmBranchImm<0x7D, "jge", SETGE>;
+def JL32ri  : McasmBranchImm<0x7C, "jl",  SETLT>;
+def JLE32ri : McasmBranchImm<0x7E, "jle", SETLE>;
 
 // Equal / Not Equal
 def : Pat<(Mcasmbrcc GR32:$lhs, GR32:$rhs, SETEQ, bb:$dst),
@@ -711,3 +730,22 @@ let isPseudo = 1, isCodeGenOnly = 1, hasSideEffects = 0,
                      (ins GR32:$lhs, i32imm:$rhs, i64imm:$cc),
                      "# SETCC32rii", []>;
 }
+
+// The false path keeps the old destination. The command reads the predicate
+// and source before writing, so either may alias the tied register.
+class ScoreCMov<DAGOperand RHS, DAGOperand Src>
+    : I<0, Pseudo, (outs GR32:$dst),
+        (ins GR32:$old, Src:$src, GR32:$lhs, RHS:$rhs, i64imm:$cc, variable_ops),
+        "# ScoreCMov", []> {
+  let isPseudo = 1;
+  let isCodeGenOnly = 1;
+  let hasSideEffects = 0;
+  let mayLoad = 0;
+  let mayStore = 0;
+  let Constraints = "$old = $dst";
+}
+
+def CMOV32rr : ScoreCMov<GR32, GR32>;
+def CMOV32ri : ScoreCMov<GR32, i32imm>;
+def CMOV32ir : ScoreCMov<i32imm, GR32>;
+def CMOV32ii : ScoreCMov<i32imm, i32imm>;

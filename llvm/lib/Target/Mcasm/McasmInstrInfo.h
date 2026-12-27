@@ -8,10 +8,6 @@
 //
 // This file contains the Mcasm implementation of the TargetInstrInfo class.
 //
-// MCASM NOTE: This is a minimal rewrite for the mcasm backend, which is a
-// simplified 32-bit integer-only architecture. Most x86-specific instruction
-// optimizations and features have been removed.
-//
 //===----------------------------------------------------------------------===//
 
 #ifndef LLVM_LIB_TARGET_MCASM_MCASMINSTRINFO_H
@@ -28,8 +24,11 @@ namespace llvm {
 class McasmSubtarget;
 
 class McasmInstrInfo : public McasmGenInstrInfo {
-  // IMPORTANT: RI must be declared first because it's used in base class constructor
   McasmRegisterInfo RI;
+
+  std::optional<DestSourcePair>
+  isCopyInstrImpl(const MachineInstr &MI) const override;
+  bool isReMaterializableImpl(const MachineInstr &MI) const override;
 
 public:
   explicit McasmInstrInfo(const McasmSubtarget &STI);
@@ -38,6 +37,31 @@ public:
   /// such, whenever a client has an instance of instruction info, it should
   /// always be able to get register info as well (through this method).
   const McasmRegisterInfo &getRegisterInfo() const { return RI; }
+
+  Register isLoadFromStackSlot(const MachineInstr &MI,
+                               int &FrameIndex) const override;
+  Register isLoadFromStackSlot(const MachineInstr &MI, int &FrameIndex,
+                               TypeSize &MemBytes) const override;
+  Register isLoadFromStackSlotPostFE(const MachineInstr &MI,
+                                     int &FrameIndex) const override;
+  Register isStoreToStackSlot(const MachineInstr &MI,
+                              int &FrameIndex) const override;
+  Register isStoreToStackSlot(const MachineInstr &MI, int &FrameIndex,
+                              TypeSize &MemBytes) const override;
+  Register isStoreToStackSlotPostFE(const MachineInstr &MI,
+                                    int &FrameIndex) const override;
+
+  bool analyzeBranch(MachineBasicBlock &MBB, MachineBasicBlock *&TBB,
+                     MachineBasicBlock *&FBB,
+                     SmallVectorImpl<MachineOperand> &Cond,
+                     bool AllowModify = false) const override;
+  bool reverseBranchCondition(
+      SmallVectorImpl<MachineOperand> &Cond) const override;
+  unsigned insertBranch(MachineBasicBlock &MBB, MachineBasicBlock *TBB,
+                        MachineBasicBlock *FBB, ArrayRef<MachineOperand> Cond,
+                        const DebugLoc &DL, int *BytesAdded = nullptr) const override;
+  unsigned removeBranch(MachineBasicBlock &MBB,
+                        int *BytesRemoved = nullptr) const override;
 
   /// copyPhysReg - Emit instructions to copy a register.
   void copyPhysReg(MachineBasicBlock &MBB, MachineBasicBlock::iterator MI,

@@ -38,6 +38,16 @@ public:
   const MCPhysReg *
   getCalleeSavedRegs(const MachineFunction *MF) const override;
 
+  // A save/reload pair accesses a VM slot twice and also needs address
+  // materialization. Charge at least three moves before the allocator's
+  // frequency discount, so a cheap split can leave the entry frame-free.
+  unsigned getCSRFirstUseCost() const override { return 3; }
+
+  const uint32_t *getCallPreservedMask(const MachineFunction &MF,
+                                       CallingConv::ID CC) const override;
+  ArrayRef<MCPhysReg>
+  getIntraCallClobberedRegs(const MachineFunction *MF) const override;
+
   /// getReservedRegs - Return reserved registers (rsp, s0-s4).
   BitVector getReservedRegs(const MachineFunction &MF) const override;
 

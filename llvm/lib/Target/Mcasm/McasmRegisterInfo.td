@@ -110,6 +110,13 @@ def s4 : McasmReg<"s4", 40>;
 // Flags register (needed for conditional operations)
 def EFLAGS : McasmReg<"flags", 41>;
 
+// Native f32 storage. Calls may clobber the entire bank. These registers
+// are assigned to selected instructions only; f32 is still a soft ABI type.
+foreach I = 0-7 in {
+  def f#I : McasmReg<"f"#I, !add(43, I)>;
+}
+def FPR32 : RegisterClass<"Mcasm", [f32], 32, (sequence "f%u", 0, 7)>;
+
 //===----------------------------------------------------------------------===//
 // Register Classes
 //===----------------------------------------------------------------------===//

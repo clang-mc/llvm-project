@@ -7,14 +7,18 @@
 //===----------------------------------------------------------------------===//
 
 #include "Mcasm.h"
+#include "McasmCallingConv.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/PatternMatch.h"
 #include "llvm/IR/Type.h"
@@ -22,6 +26,7 @@
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/KnownBits.h"
 #include "llvm/Support/MathExtras.h"
+#include "llvm/Transforms/Scalar.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 
 using namespace llvm;
@@ -56,6 +61,9 @@ public:
       : ModulePass(ID), OptLevel(OptLevel) {}
 
   bool runOnModule(Module &M) override;
+  void getAnalysisUsage(AnalysisUsage &AU) const override {
+    AU.addRequired<TargetTransformInfoWrapperPass>();
+  }
 
 private:
   CodeGenOptLevel OptLevel;
@@ -177,16 +185,128 @@ static Value *matchBitTrickAbs(Instruction &I) {
   return buildBranchFriendlyAbs(I, X, false);
 }
 
+// Count ABI words up to this argument. Unknown aggregate layouts can also
+// consume argument registers, so don't assume the value is available.
+static bool mayLoadStackArgument(const Argument &A) {
+  unsigned Words = 0;
+  const unsigned Limit = getMcasmNumArgRegs();
+  for (const Argument &Arg : A.getParent()->args()) {
+    Type *Ty = Arg.getType();
+    if (Ty->isIntegerTy(64) || Ty->isDoubleTy())
+      ++Words;
+    else if (!Ty->isPointerTy() && !Ty->isFloatTy() &&
+             (!Ty->isIntegerTy() || Ty->getIntegerBitWidth() > 32))
+      return true;
+    if (++Words > Limit)
+      return true;
+    if (&Arg == &A)
+      break;
+  }
+  return false;
+}
+
+// A predicated write is cheap when both values are available. Keep the
+// diamond if either arm has private work that MachineSink could put on just
+// one path, e.g. a load, division, or bit operation lowered to a helper.
+static bool shouldBranchifySelect(const SelectInst &Sel,
+                                  CodeGenOptLevel Level) {
+  if (!Sel.getType()->isIntegerTy(32) && !Sel.getType()->isIntegerTy(64))
+    return false;
+
+  // At -O0 no sinking pass runs and the fast allocator spills values live
+  // across a diamond. Keep even the two independent halves of an i64.
+  if (Level == CodeGenOptLevel::None || Sel.getFunction()->hasOptNone())
+    return false;
+
+  // One branch covers both words, while two conditional writes have to
+  // repeat the predicate and may need two separate fallback copies.
+  if (Sel.getType()->isIntegerTy(64))
+    return true;
+
+  auto CanSink = [](const Value *V) {
+    if (!V->hasOneUse())
+      return false;
+    if (const auto *A = dyn_cast<Argument>(V))
+      return mayLoadStackArgument(*A);
+    const auto *I = dyn_cast<Instruction>(V);
+    return I && !isa<PHINode>(I) && !I->mayHaveSideEffects();
+  };
+  return CanSink(Sel.getTrueValue()) || CanSink(Sel.getFalseValue());
+}
+
 static Value *branchifySelect(SelectInst &Sel) {
   BasicBlock *ThenBB = nullptr;
   BasicBlock *ElseBB = nullptr;
-  SplitBlockAndInsertIfThenElse(Sel.getCondition(), &Sel, &ThenBB, &ElseBB);
+  // A poison condition can yield a discarded poison value from select,
+  // whereas feeding it directly to a branch is undefined behavior.
+  Value *Cond = IRBuilder<>(&Sel).CreateFreeze(Sel.getCondition());
+  SplitBlockAndInsertIfThenElse(Cond, &Sel, &ThenBB, &ElseBB, false, false,
+                                Sel.getMetadata(LLVMContext::MD_prof));
 
   auto *Phi = PHINode::Create(Sel.getType(), 2, Sel.getName() + ".branch",
                               Sel.getIterator());
+  if (isa<FPMathOperator>(&Sel))
+    Phi->copyFastMathFlags(&Sel);
   Phi->addIncoming(Sel.getTrueValue(), ThenBB);
   Phi->addIncoming(Sel.getFalseValue(), ElseBB);
   return Phi;
+}
+
+// Find expensive work hidden by cheap wrappers, e.g. zext (fcmp ...).
+// This is only a profitability query. LLVM Sink decides what can move,
+// including dependencies used more than once inside the selected arm.
+static bool hasExpensiveArm(const SelectInst &Sel,
+                            const TargetTransformInfo &TTI) {
+  if (!Sel.getCondition()->getType()->isIntegerTy(1))
+    return false;
+  SmallVector<const Value *, 4> Work = {Sel.getTrueValue(),
+                                        Sel.getFalseValue()};
+  while (!Work.empty()) {
+    auto *I = dyn_cast<Instruction>(Work.pop_back_val());
+    if (!I || I->getParent() != Sel.getParent() || !I->hasOneUse() ||
+        isa<SelectInst>(I) || !isSafeToSpeculativelyExecute(I))
+      continue;
+    if (auto *CB = dyn_cast<CallBase>(I); CB && CB->isConvergent())
+      continue;
+    if (TTI.isExpensiveToSpeculativelyExecute(I))
+      return true;
+    llvm::append_range(Work, I->operand_values());
+  }
+  return false;
+}
+
+// Predictable score writes are cheap, so CodeGenPrepare leaves selects
+// alone. SelectOptimize's one-use slices would split a repeated operand
+// from its consumer. Use the generic IR Sink pass only on affected functions,
+// before legalization introduces calls that MachineSink cannot move.
+static bool sinkExpensiveSelects(Module &M,
+                                 TargetTransformInfoWrapperPass &WP) {
+  legacy::FunctionPassManager PM(&M);
+  PM.add(createSinkingPass());
+  PM.doInitialization();
+  bool Changed = false;
+  for (Function &F : M) {
+    if (F.isDeclaration() || F.hasOptNone() || F.hasOptSize() ||
+        F.hasFnAttribute(Attribute::StrictFP))
+      continue;
+    const TargetTransformInfo &TTI = WP.getTTI(F);
+    SmallVector<SelectInst *, 4> Selects;
+    for (Instruction &I : instructions(F))
+      if (auto *Sel = dyn_cast<SelectInst>(&I);
+          Sel && hasExpensiveArm(*Sel, TTI))
+        Selects.push_back(Sel);
+    if (Selects.empty())
+      continue;
+
+    for (SelectInst *Sel : Selects) {
+      Sel->replaceAllUsesWith(branchifySelect(*Sel));
+      Sel->eraseFromParent();
+    }
+    PM.run(F);
+    Changed = true;
+  }
+  PM.doFinalization();
+  return Changed;
 }
 
 // Extract the masked portion using two shifts that share the same scale.
@@ -324,8 +444,12 @@ static bool lowerScaledProduct(TruncInst &Trunc, const DataLayout &DL) {
 bool McasmLowerBitOpsPass::runOnModule(Module &M) {
   bool Changed = false;
 
+  if (OptLevel >= CodeGenOptLevel::Default)
+    Changed =
+        sinkExpensiveSelects(M, getAnalysis<TargetTransformInfoWrapperPass>());
+
   if (!McasmLowerBitOps)
-    return false;
+    return Changed;
 
   LLVMContext &Ctx = M.getContext();
   Type *I32 = Type::getInt32Ty(Ctx);
@@ -355,7 +479,7 @@ bool McasmLowerBitOpsPass::runOnModule(Module &M) {
             BitOps.push_back(BO);
 
         if (auto *Sel = dyn_cast<SelectInst>(&I)) {
-          if (Sel->getType()->isIntegerTy(32) || Sel->getType()->isIntegerTy(64))
+          if (shouldBranchifySelect(*Sel, OptLevel))
             SelectsToBranchify.push_back(Sel);
           continue;
         }

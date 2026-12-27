@@ -67,7 +67,7 @@ public:
     LongLongWidth = 64;  // long long is 64-bit
     LongLongAlign = 32;  // 4-byte alignment (32 bits)
 
-    // Float types (mcasm doesn't support float, but set for completeness)
+    // C memory and call boundaries carry IEEE binary32/binary64 bits.
     FloatWidth = 32;      // 32 bits = 4 bytes
     FloatAlign = 32;      // 32-bit word alignment
     DoubleWidth = 64;     // 64 bits = 8 bytes

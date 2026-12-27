@@ -21,9 +21,9 @@ define i32 @clip(i32 %x, i32 %y) {
 
 ; CHECK-LABEL: scale:
 ; CHECK: compute rax {
-; CHECK-NEXT: from_int %0, r0
-; CHECK-NEXT: mul %1, %0, 0.25f
-; CHECK-NEXT: from_float %2, %1
+; CHECK-NEXT: itof %0, r0
+; CHECK-NEXT: fmul %1, %0, 0.25f
+; CHECK-NEXT: ftoi %2, %1
 ; CHECK-NEXT: yield %2
 define i32 @scale(i32 %x) {
   %a = sitofp i32 %x to float
@@ -32,10 +32,16 @@ define i32 @scale(i32 %x) {
   ret i32 %r
 }
 
-; An arbitrary soft-float register holds bits, not a numeric score.
+; A defined fptosi of a product excludes NaN and infinity in both operands.
+; Decode the ABI bits and keep the product inside the conversion.
 ; CHECK-LABEL: bits:
-; CHECK-NOT: compute
-; CHECK: ret
+; CHECK: compute rax {
+; CHECK-NEXT: fdec %0, r0
+; CHECK-NEXT: fmul %1, %0, 0.25f
+; CHECK-NEXT: ftoi %2, %1
+; CHECK-NEXT: yield %2
+; CHECK-NEXT: }
+; CHECK-NEXT: ret
 define i32 @bits(float %x) {
   %b = fmul float %x, 0.25
   %r = fptosi float %b to i32
@@ -107,7 +113,7 @@ define i32 @cut(i32 %x) {
 ; CHECK-LABEL: ratio:
 ; CHECK: compute rax {
 ; CHECK: fdiv %{{[0-9]+}},
-; CHECK-NEXT: from_float
+; CHECK-NEXT: ftoi
 define i32 @ratio(i32 %x, i32 %y) {
   %a = and i32 %x, 65535
   %b = and i32 %y, 255

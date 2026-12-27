@@ -130,6 +130,7 @@ def : Proc<"i686", [FeatureNOPL, Is32Bit]>;
 defm : RemapAllTargetPseudoPointerOperands<x86_ptr_rc>;
 
 def Mcasm : Target {
+  let AllowRegisterRenaming = 1;
   let InstructionSet = McasmInstrInfo;
   let AssemblyWriters = [McasmAsmWriter];
   let AssemblyParsers = [McasmAsmParser];

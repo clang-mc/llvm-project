@@ -21,7 +21,9 @@ def CSR_NoRegs : CalleeSavedRegs<(add)>;
 // Standard callee-saved registers: x0-x15
 // These registers must be preserved across function calls
 def CSR_Mcasm_32 : CalleeSavedRegs<(add x0, x1, x2, x3, x4, x5, x6, x7,
-                                        x8, x9, x10, x11, x12, x13, x14, x15)>;
+                                        x8, x9, x10, x11, x12, x13, x14, x15)> {
+  let OtherPreserved = (add rsp);
+}
 
 // All registers saved (for special cases like interrupt handlers)
 def CSR_Mcasm_32_AllRegs : CalleeSavedRegs<(add r0, r1, r2, r3, r4, r5, r6, r7,

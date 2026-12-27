@@ -117,6 +117,9 @@ class ShrinkWrapImpl {
   MachineDominatorTree *MDT = nullptr;
   MachinePostDominatorTree *MPDT = nullptr;
 
+  /// Explore additional save/restore regions on targets that opt in.
+  bool ExtendedRegions = false;
+
   /// Current safe point found for the prologue.
   /// The prologue will be inserted before the first instruction
   /// in this basic block.
@@ -230,6 +233,8 @@ class ShrinkWrapImpl {
     EntryFreq = MBFI->getEntryFreq();
     const TargetSubtargetInfo &Subtarget = MF.getSubtarget();
     const TargetInstrInfo &TII = *Subtarget.getInstrInfo();
+    ExtendedRegions =
+        Subtarget.getFrameLowering()->enableExtendedShrinkWrapping(MF);
     FrameSetupOpcode = TII.getCallFrameSetupOpcode();
     FrameDestroyOpcode = TII.getCallFrameDestroyOpcode();
     SP = Subtarget.getTargetLowering()->getStackPointerRegisterToSaveRestore();
@@ -307,11 +312,15 @@ bool ShrinkWrapImpl::useOrDefCSROrFI(const MachineInstr &MI, RegScavenger *RS,
   /// caller's stack may get accessed when passing an argument via the stack,
   /// but not the stack of the current function.
   ///
-  auto IsKnownNonStackPtr = [](MachineMemOperand *Op) {
+  auto IsKnownNonStackPtr = [this](MachineMemOperand *Op) {
     if (Op->getValue()) {
       const Value *UO = getUnderlyingObject(Op->getValue());
       if (!UO)
         return false;
+      // A pointer induction PHI can still have a single non-stack base.
+      // This bounded walk falls back when origins differ or are unknown.
+      if (ExtendedRegions && isa<PHINode>(UO))
+        UO = getUnderlyingObjectAggressive(UO);
       if (auto *Arg = dyn_cast<Argument>(UO))
         return !Arg->hasPassPointeeByValueCopyAttr();
       return isa<GlobalValue>(UO);
@@ -661,9 +670,21 @@ bool ShrinkWrapImpl::postShrinkWrapping(bool HasCandidate, MachineFunction &MF,
   }
 
   const TargetFrameLowering *TFI = MF.getSubtarget().getFrameLowering();
-  if (!NewSave || NewSave == InitSave ||
-      isSaveReachableThroughClean(NewSave, CleanPreds) ||
-      !TFI->canUseAsPrologue(*NewSave))
+  if (!NewSave || NewSave == InitSave || !TFI->canUseAsPrologue(*NewSave))
+    return false;
+
+  if (ExtendedRegions) {
+    // A clean path nested entirely below the new prologue still needs an
+    // epilogue. Keep it on the restore side of the split. A clean predecessor
+    // reachable both with and without the prologue remains ambiguous.
+    llvm::erase_if(CleanPreds, [&](MachineBasicBlock *Pred) {
+      if (!MDT->dominates(NewSave, Pred))
+        return false;
+      DirtyPreds.push_back(Pred);
+      return true;
+    });
+  }
+  if (CleanPreds.empty() || isSaveReachableThroughClean(NewSave, CleanPreds))
     return false;
 
   // Now we know that splitting a restore point can isolate the restore point
@@ -790,17 +811,24 @@ void ShrinkWrapImpl::updateSaveRestorePoints(MachineBasicBlock &MBB,
         if (!Save)
           break;
       } else {
-        // If the loop does not exit, there is no point in looking
-        // for a post-dominator outside the loop.
-        SmallVector<MachineBasicBlock*, 4> ExitBlocks;
-        MLI->getLoopFor(Restore)->getExitingBlocks(ExitBlocks);
-        // Push Restore outside of this loop.
-        // Look for the immediate post-dominator of the loop exits.
-        MachineBasicBlock *IPdom = Restore;
-        for (MachineBasicBlock *LoopExitBB: ExitBlocks) {
-          IPdom = FindIDom<>(*IPdom, LoopExitBB->successors(), *MPDT);
-          if (!IPdom)
-            break;
+        MachineLoop *Loop = MLI->getLoopFor(Restore);
+        SmallVector<MachineBasicBlock *, 4> ExitBlocks;
+        MachineBasicBlock *IPdom = nullptr;
+        if (ExtendedRegions) {
+          // Find a single common post-dominator of the loop exits. Looking
+          // at each exiting block separately can reject the same common
+          // join on its second occurrence.
+          Loop->getExitBlocks(ExitBlocks);
+          if (!ExitBlocks.empty())
+            IPdom = FindIDom<>(*Restore, ExitBlocks, *MPDT);
+        } else {
+          Loop->getExitingBlocks(ExitBlocks);
+          IPdom = Restore;
+          for (MachineBasicBlock *LoopExitBB : ExitBlocks) {
+            IPdom = FindIDom<>(*IPdom, LoopExitBB->successors(), *MPDT);
+            if (!IPdom)
+              break;
+          }
         }
         // If the immediate post-dominator is not in a less nested loop,
         // then we are stuck in a program with an infinite loop.

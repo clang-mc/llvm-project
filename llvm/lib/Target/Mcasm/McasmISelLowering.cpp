@@ -78,10 +78,9 @@ McasmTargetLowering::McasmTargetLowering(const McasmTargetMachine &TM,
   // Set up the register classes
   addRegisterClass(MVT::i32, &Mcasm::GR32RegClass);
 
-  // Floating point - mcasm does not have FP hardware
-  // f32 and f64 are NOT registered - LLVM will use TypeSoftenFloat to convert:
-  //   f32 鈫?i32 (bit representation), f64 鈫?i64 鈫?two i32 halves
-  // All FP operations become software library calls (__addsf3, __adddf3, etc.)
+  // Keep f32/f64 soft at the ABI and in memory. Pre-legalization combines
+  // can select finite f32 expressions with a private FPR scratch def.
+  // All remaining floating-point arithmetic follows normal softening.
 
   // i64 type handling - mcasm is 32-bit, so i64 operations need special handling
   // Tell LLVM that i64 is not a native type and should be promoted/expanded
@@ -122,6 +121,7 @@ McasmTargetLowering::McasmTargetLowering(const McasmTargetMachine &TM,
   setMinStackArgumentAlignment(Align(4));
 
   // Use known bits before legalization hides the inputs behind target nodes.
+  setTargetDAGCombine(ISD::SETCC);
   setTargetDAGCombine(ISD::AND);
   setTargetDAGCombine(ISD::SRL);
   setTargetDAGCombine(ISD::SRA);
@@ -134,6 +134,10 @@ McasmTargetLowering::McasmTargetLowering(const McasmTargetMachine &TM,
   setTargetDAGCombine(ISD::UREM);
   setTargetDAGCombine({ISD::ADD, ISD::SUB, ISD::MUL, ISD::SMAX, ISD::SMIN,
                        ISD::UMAX, ISD::UMIN, ISD::FP_TO_SINT, ISD::FP_TO_UINT,
+                       ISD::SINT_TO_FP, ISD::UINT_TO_FP,
+                       ISD::FADD, ISD::FSUB, ISD::FMUL, ISD::FDIV,
+                       ISD::FABS, ISD::FNEG, ISD::FSQRT,
+                       ISD::FMINIMUM, ISD::FMAXIMUM, ISD::FMINNUM, ISD::FMAXNUM,
                        ISD::BITCAST, ISD::VECREDUCE_ADD});
 
   // Basic arithmetic operations - legal by default for i32
@@ -331,8 +335,7 @@ McasmTargetLowering::McasmTargetLowering(const McasmTargetMachine &TM,
   setOperationAction(ISD::BR_CC, MVT::i32, Custom);
   // SELECT_CC stays Expand; with SETCC+SELECT both Custom, there is no cycle.
   setOperationAction(ISD::SELECT_CC, MVT::i32, Expand);
-  // mcasm has no CMOV/select instruction. Lower i32 SELECT with custom
-  // branchless arithmetic.
+  // A conditional score write can consume the comparison directly.
   setOperationAction(ISD::SELECT, MVT::i32, Custom);
   // Custom-lower i64 select by splitting into two i32 selects.
   setOperationAction(ISD::SELECT, MVT::i64, Custom);
@@ -463,6 +466,16 @@ McasmTargetLowering::getConstraintType(StringRef Constraint) const {
 std::pair<unsigned, const TargetRegisterClass *>
 McasmTargetLowering::getRegForInlineAsmConstraint(
     const TargetRegisterInfo *TRI, StringRef Constraint, MVT VT) const {
+  // The generic lookup skips FPR32 because f32 still uses a soft ABI.
+  // A named clobber carries no value and can refer to the native scratch
+  // bank without making f32 legal for ordinary inline-asm operands.
+  if (VT == MVT::Other && Constraint.starts_with("{") &&
+      Constraint.ends_with("}")) {
+    StringRef Name = Constraint.drop_front().drop_back();
+    for (MCPhysReg R : Mcasm::FPR32RegClass)
+      if (Name.equals_insensitive(TRI->getRegAsmName(R)))
+        return {R, &Mcasm::FPR32RegClass};
+  }
   if (Constraint.size() == 1) {
     switch (Constraint[0]) {
     case 'r':
@@ -850,11 +863,17 @@ SDValue McasmTargetLowering::LowerCall(
     Ops.push_back(DAG.getRegister(RegsToPass[i].first,
                                    RegsToPass[i].second.getValueType()));
 
+  // Keep ABI clobbers on the call, including tail and indirect calls. IPRA
+  // can replace the mask with the exact clobbers of a known local callee.
+  const auto *TRI = Subtarget.getRegisterInfo();
+  Ops.push_back(DAG.getRegisterMask(TRI->getCallPreservedMask(MF, CallConv)));
   if (Glue.getNode())
     Ops.push_back(Glue);
 
   if (IsTailCall) {
-    // Tail call: JMP directly to the callee, no return value handling needed
+    // Propagate the callee's register mask even in a tail-only wrapper,
+    // where hasCalls() is false. The jump needs no return value handling.
+    MF.getFrameInfo().setHasTailCall();
     return DAG.getNode(McasmISD::TC_RETURN, dl, MVT::Other, Ops);
   }
 
@@ -1017,11 +1036,14 @@ const char *McasmTargetLowering::getTargetNodeName(unsigned Opcode) const {
     return "McasmISD::LOOKUP_NIBBLE";
   case McasmISD::COMPUTE:
     return "McasmISD::COMPUTE";
+  case McasmISD::COMPUTE_F32:
+    return "McasmISD::COMPUTE_F32";
   case McasmISD::FLOOR_DIV:
     return "McasmISD::FLOOR_DIV";
   case McasmISD::FLOOR_REM:
     return "McasmISD::FLOOR_REM";
   case McasmISD::SETCC_SCORE:     return "McasmISD::SETCC_SCORE";
+  case McasmISD::SELECT_SCORE:    return "McasmISD::SELECT_SCORE";
   }
 }
 
@@ -1891,6 +1913,24 @@ SDValue McasmTargetLowering::lowerCTPOP(SDValue Op, SelectionDAG &DAG) const {
       DAG.getNode(ISD::MUL, DL, VT, Sign, DAG.getConstant(3, DL, VT)));
 }
 
+void McasmTargetLowering::computeKnownBitsForTargetNode(
+    SDValue Op, KnownBits &Known, const APInt &DemandedElts,
+    const SelectionDAG &DAG, unsigned Depth) const {
+  // The score holds the success flag itself. All but the low bit are zero
+  // even when the predicate was expanded to several score comparisons.
+  auto IsBoolean = [](SDValue V) {
+    auto *C = dyn_cast<ConstantSDNode>(V);
+    return C && C->getZExtValue() <= 1;
+  };
+  if (Op.getOpcode() == McasmISD::SETCC_SCORE ||
+      (Op.getOpcode() == McasmISD::SELECT_SCORE &&
+       IsBoolean(Op.getOperand(0)) && IsBoolean(Op.getOperand(1)))) {
+    Known.Zero.setBitsFrom(1);
+    return;
+  }
+  TargetLowering::computeKnownBitsForTargetNode(Op, Known, DemandedElts, DAG, Depth);
+}
+
 SDValue McasmTargetLowering::lowerSETCC(SDValue Op, SelectionDAG &DAG) const {
   SDLoc DL(Op);
   SDValue LHS = Op.getOperand(0);
@@ -1932,36 +1972,72 @@ SDValue McasmTargetLowering::lowerSETCC(SDValue Op, SelectionDAG &DAG) const {
                      LHS, RHS, DAG.getCondCode(CC));
 }
 
-// Lower SELECT to branchless arithmetic (mcasm has no CMOV instruction).
-//
-// Precondition: Cond is a boolean i32 value (0 = false, 1 = true).
-// This holds because: (a) the condition comes from lowerSETCC which produces
-// 0/1, and (b) i1 conditions are zero-extended to i32 during type legalization.
-//
-// result = FalseVal + Cond * (TrueVal - FalseVal), modulo 2^32.
 SDValue McasmTargetLowering::lowerSELECT(SDValue Op, SelectionDAG &DAG) const {
   SDLoc DL(Op);
-  SDValue Cond = Op.getOperand(0); // 0 or 1
+  SDValue Cond = Op.getOperand(0);
   SDValue TrueVal = Op.getOperand(1);
   SDValue FalseVal = Op.getOperand(2);
 
-  auto materializeFrameIndex = [&](SDValue V) -> SDValue {
-    if (V.getOpcode() != ISD::FrameIndex)
-      return V;
-    return DAG.getNode(ISD::ADD, DL, MVT::i32, V,
-                       DAG.getConstant(0, DL, MVT::i32));
-  };
+  // Legalization can visit the select before or after its comparison. Use
+  // lowerSETCC's signed normalization in both orders, including unsigned tests.
+  if (Cond.getOpcode() == ISD::SETCC)
+    if (SDValue Score = lowerSETCC(Cond, DAG))
+      Cond = Score;
+
+  SDValue LHS, RHS;
+  ISD::CondCode CC;
+  // At -O0 consuming two frame addresses already ties up the fast
+  // allocator's working registers. Shorten both comparison live ranges by
+  // materializing the predicate first in this case.
+  bool KeepBool = DAG.getOptLevel() == CodeGenOptLevel::None &&
+                  TrueVal.getOpcode() == ISD::FrameIndex &&
+                  FalseVal.getOpcode() == ISD::FrameIndex;
+  if (Cond.getOpcode() == McasmISD::SETCC_SCORE && !KeepBool) {
+    LHS = Cond.getOperand(0);
+    RHS = Cond.getOperand(1);
+    CC = cast<CondCodeSDNode>(Cond.getOperand(2))->get();
+    if (isa<ConstantSDNode>(LHS) && !isa<ConstantSDNode>(RHS)) {
+      std::swap(LHS, RHS);
+      CC = ISD::getSetCCSwappedOperands(CC);
+    }
+  } else {
+    LHS = DAG.getZExtOrTrunc(Cond, DL, MVT::i32);
+    RHS = DAG.getConstant(0, DL, MVT::i32);
+    CC = ISD::SETNE;
+  }
 
   auto selectI32 = [&](SDValue TV, SDValue FV) -> SDValue {
-    TV = materializeFrameIndex(TV);
-    FV = materializeFrameIndex(FV);
-    SDValue Cond32 = Cond;
-    if (Cond32.getValueType() != MVT::i32)
-      Cond32 = DAG.getNode(ISD::ZERO_EXTEND, DL, MVT::i32, Cond32);
-
-    SDValue Diff = DAG.getNode(ISD::SUB, DL, MVT::i32, TV, FV);
-    SDValue Delta = DAG.getNode(ISD::MUL, DL, MVT::i32, Cond32, Diff);
-    return DAG.getNode(ISD::ADD, DL, MVT::i32, FV, Delta);
+    if (TV == FV)
+      return TV;
+    // A multi-test boolean already has a tied fallback. Feed the select
+    // arms directly to the test rather than materializing a boolean first.
+    if (Cond.getOpcode() == McasmISD::SELECT_SCORE && Cond.hasOneUse() &&
+        ((isNullConstant(Cond.getOperand(0)) && isOneConstant(Cond.getOperand(1))) ||
+         (isOneConstant(Cond.getOperand(0)) && isNullConstant(Cond.getOperand(1))))) {
+      if (isOneConstant(Cond.getOperand(0)))
+        std::swap(TV, FV);
+      SmallVector<SDValue, 16> Ops{FV, TV};
+      Ops.append(Cond->op_begin() + 2, Cond->op_end());
+      return DAG.getNode(McasmISD::SELECT_SCORE, DL, MVT::i32, Ops);
+    }
+    // Equality makes the two operands interchangeable on the equal path.
+    if ((TV == LHS && FV == RHS) || (TV == RHS && FV == LHS)) {
+      if (CC == ISD::SETEQ)
+        return FV;
+      if (CC == ISD::SETNE)
+        return TV;
+    }
+    // FV is tied to the result. Prefer an available register as the old
+    // value and a literal for the conditional write. Otherwise try to reuse
+    // a dying input without a copy.
+    ISD::CondCode Pred = CC;
+    if (!isa<ConstantSDNode>(TV) &&
+        (isa<ConstantSDNode>(FV) || (TV.hasOneUse() && !FV.hasOneUse()))) {
+      std::swap(TV, FV);
+      Pred = ISD::getSetCCInverse(Pred, MVT::i32);
+    }
+    return DAG.getNode(McasmISD::SELECT_SCORE, DL, MVT::i32,
+                       {FV, TV, LHS, RHS, DAG.getCondCode(Pred)});
   };
 
   if (Op.getSimpleValueType() == MVT::i32)
@@ -2531,8 +2607,42 @@ static SDValue combineMaskedBits(SDNode *N, SelectionDAG &DAG) {
 
 SDValue McasmTargetLowering::PerformDAGCombine(SDNode *N,
                                                DAGCombinerInfo &DCI) const {
+  // Two single-use comparisons can share a conditional move. Invert both
+  // tests and swap the constants for OR. No operation is speculated across
+  // a control-flow edge, and the default is explicit even on short circuit.
+  if ((N->getOpcode() == ISD::AND || N->getOpcode() == ISD::OR) &&
+      (N->getValueType(0) == MVT::i1 || N->getValueType(0) == MVT::i32) &&
+      DCI.DAG.getOptLevel() != CodeGenOptLevel::None) {
+    SelectionDAG &DAG = DCI.DAG;
+    SDValue L = N->getOperand(0), R = N->getOperand(1);
+    auto isTest = [](SDValue V) {
+      return V.hasOneUse() &&
+             (V.getOpcode() == McasmISD::SETCC_SCORE ||
+              (V.getOpcode() == ISD::SETCC && V.getOperand(0).getValueType() == MVT::i32));
+    };
+    if (isTest(L) && isTest(R)) {
+      SDLoc DL(N);
+      bool Invert = N->getOpcode() == ISD::OR;
+      SmallVector<SDValue, 8> Ops{DAG.getConstant(Invert, DL, MVT::i32),
+                                  DAG.getConstant(!Invert, DL, MVT::i32)};
+      for (SDValue V : {L, R}) {
+        if (V.getOpcode() == ISD::SETCC)
+          V = lowerSETCC(V, DAG);
+        if (!V)
+          return {};
+        auto CC = cast<CondCodeSDNode>(V.getOperand(2))->get();
+        if (Invert)
+          CC = ISD::getSetCCInverse(CC, MVT::i32);
+        Ops.append({V.getOperand(0), V.getOperand(1), DAG.getCondCode(CC)});
+      }
+      SDValue Test = DAG.getNode(McasmISD::SELECT_SCORE, DL, MVT::i32, Ops);
+      return DAG.getZExtOrTrunc(Test, DL, N->getValueType(0));
+    }
+  }
+
   if (DCI.isBeforeLegalize() && N->getOpcode() < ISD::BUILTIN_OP_END &&
-      N->getValueType(0) == MVT::i32)
+      (N->getValueType(0) == MVT::i32 || N->getValueType(0) == MVT::f32 ||
+       N->getValueType(0) == MVT::i1))
     if (SDValue Block = tryMcasmCompute(N, DCI.DAG))
       return Block;
 
