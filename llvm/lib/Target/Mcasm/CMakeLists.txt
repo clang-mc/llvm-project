@@ -28,6 +28,7 @@ set(sources
   McasmFrameLowering.cpp
   McasmCallingConv.cpp
   McasmCompute.cpp
+  McasmVector.cpp
   McasmPrepareF32.cpp
   McasmF32Registers.cpp
   McasmSlotIV.cpp

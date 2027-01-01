@@ -23,6 +23,7 @@
 
 #include "McasmAsmPrinter.h"
 #include "McasmCompute.h"
+#include "McasmMachineFunctionInfo.h"
 #include "llvm/TargetParser/McasmABI.h"
 #include "llvm/IR/Metadata.h"
 #include "TargetInfo/McasmDebug.h"
@@ -1051,6 +1052,37 @@ static std::string scoreCondition(const MachineInstr &MI, unsigned First) {
 }
 
 void McasmAsmPrinter::emitInstruction(const MachineInstr *MI) {
+  if (MI->getOpcode() == Mcasm::VSET) {
+    OutStreamer->emitRawText(
+        Twine("\tvset ") + Twine(MI->getOperand(0).getImm()) + ", " +
+        McasmInstPrinter::getRegisterName(MI->getOperand(1).getReg()));
+    return;
+  }
+  if (MI->getOpcode() == Mcasm::VDOT) {
+    const MDNode *Info = MF->getInfo<McasmMachineFunctionInfo>()->getDotTable(
+        MI->getOperand(2).getImm());
+    if (Info->getNumOperands() != 3)
+      report_fatal_error("invalid Mcasm dot table");
+    auto *First = mdconst::dyn_extract<ConstantInt>(Info->getOperand(0));
+    auto *Width = mdconst::dyn_extract<ConstantInt>(Info->getOperand(1));
+    auto *Data = mdconst::dyn_extract<ConstantDataArray>(Info->getOperand(2));
+    if (!First || !Width || !Data || !Data->getElementType()->isIntegerTy(32))
+      report_fatal_error("invalid Mcasm dot coefficients");
+    std::string Text;
+    raw_string_ostream OS(Text);
+    OS << "\tvdot "
+       << McasmInstPrinter::getRegisterName(MI->getOperand(0).getReg()) << ", "
+       << McasmInstPrinter::getRegisterName(MI->getOperand(1).getReg()) << ", "
+       << First->getValue() << ", " << Width->getValue() << ", [";
+    for (unsigned I = 0; I < Data->getNumElements(); ++I) {
+      if (I)
+        OS << ',';
+      OS << int32_t(Data->getElementAsInteger(I));
+    }
+    OS << ']';
+    OutStreamer->emitRawText(Text);
+    return;
+  }
   if (MI->getOpcode() == Mcasm::COMPUTE ||
       MI->getOpcode() == Mcasm::COMPUTE_F32 ||
       MI->getOpcode() == Mcasm::COMPUTE_NATIVE) {
@@ -1171,8 +1203,11 @@ void McasmAsmPrinter::emitGlobalIFunc(Module &, const GlobalIFunc &GI) {
 }
 
 void McasmAsmPrinter::emitGlobalVariable(const GlobalVariable *GV) {
-  // Only emit initialized global variables
-  if (!GV->hasInitializer()) {
+  // Folding a table into instruction operands may remove its last IR use
+  // after GlobalDCE. Keep tables which still have a scalar or external user.
+  if (!GV->hasInitializer() ||
+      (useMcasmConstMatrix() && GV->hasLocalLinkage() && GV->isConstant() &&
+       !GV->getInitializer()->needsRelocation() && GV->hasZeroLiveUses())) {
     return;
   }
 

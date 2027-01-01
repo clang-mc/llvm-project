@@ -21,6 +21,16 @@
 // these intrinsics order precisely against the surrounding scratch inline asm
 // that also touches __mc_state -- without a blunt full-memory clobber.
 let TargetPrefix = "mcasm" in {
+  // Backend-only snapshots of loop-invariant vectors. The metadata carries
+  // the first slot, row width and flattened constant coefficient table.
+  def int_mcasm_vset
+      : Intrinsic<[], [llvm_i32_ty, llvm_i32_ty],
+                  [IntrInaccessibleMemOnly, IntrWriteMem, IntrWillReturn,
+                   ImmArg<ArgIndex<0>>]>;
+  def int_mcasm_vdot
+      : Intrinsic<[llvm_i32_ty], [llvm_i32_ty, llvm_metadata_ty],
+                  [IntrInaccessibleMemOnly, IntrReadMem, IntrWillReturn]>;
+
   def int_mcasm_str_begin
       : Intrinsic<[], [llvm_ptr_ty /*s*/, llvm_ptr_ty /*mc_state*/],
                   [IntrArgMemOnly, IntrWillReturn, ReadOnly<ArgIndex<0>>]>;

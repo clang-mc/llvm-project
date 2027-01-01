@@ -36,6 +36,9 @@ using namespace llvm;
 namespace {
 cl::opt<bool> EnableBlocks("mcasm-compute-blocks", cl::Hidden, cl::init(false),
                            cl::desc("Select Minecraft 26.3 compute blocks"));
+cl::opt<bool>
+    EnableMatrix("mcasm-const-matrix", cl::Hidden, cl::init(true),
+                 cl::desc("Specialize constant i32 matrix reductions"));
 cl::opt<bool> EnableF32("mcasm-compute-f32", cl::Hidden, cl::init(true),
                         cl::desc("Use binary32 providers in Mcasm compute blocks"));
 
@@ -827,6 +830,8 @@ bool llvm::buildMcasmNativeCompute(MachineInstr &MI, Register Score,
 
 bool llvm::useMcasmSingleF32() { return SingleF32; }
 
+bool llvm::useMcasmConstMatrix() { return EnableBlocks && EnableMatrix; }
+
 bool llvm::useMcasmF32Compute(const Function &F) {
   return EnableBlocks && EnableF32 && !F.hasOptNone() &&
          !F.hasFnAttribute(Attribute::StrictFP) &&
@@ -840,6 +845,11 @@ bool llvm::isMcasmComputeDot(const IntrinsicInst *II) {
   auto *Mul = dyn_cast<BinaryOperator>(II->getArgOperand(0));
   if (!Mul || Mul->getOpcode() != Instruction::Mul || !Mul->hasOneUse())
     return false;
+  if (useMcasmConstMatrix() && isa<FixedVectorType>(Mul->getType()))
+    for (Value *Input : Mul->operands())
+      if (auto *L = dyn_cast<LoadInst>(Input);
+          L && getMcasmDotOperand(*L) == McasmDotOperand::Table)
+        return true;
   for (Value *Input : Mul->operands()) {
     auto *Ext = dyn_cast<ZExtInst>(Input);
     if (!Ext || Ext->getSrcTy() !=

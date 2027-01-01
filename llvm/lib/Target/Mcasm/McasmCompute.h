@@ -15,6 +15,7 @@
 namespace llvm {
 class Function;
 class IntrinsicInst;
+class LoadInst;
 class MachineInstr;
 class Pass;
 class Register;
@@ -22,12 +23,20 @@ class TargetInstrInfo;
 class SDNode;
 class SDValue;
 class SelectionDAG;
+class ScalarEvolution;
 
 bool buildMcasmNativeCompute(MachineInstr &MI, Register Score, Register Acc,
                              Register Next, const TargetInstrInfo &TII);
 Pass *createMcasmF32AccumulatorPass();
 Pass *createMcasmExpandF32SpillsPass();
-Pass *createMcasmPrepareF32Pass(CodeGenOptLevel OptLevel);
+Pass *createMcasmPrepareComputePass(CodeGenOptLevel OptLevel);
+bool lowerMcasmVectorDots(Function &F, ScalarEvolution &SE);
+bool useMcasmConstMatrix();
+inline constexpr unsigned McasmVectorLanes = 32;
+inline constexpr unsigned McasmVectorSlots = 256;
+inline constexpr unsigned McasmMinDotWidth = 4;
+enum class McasmDotOperand { None, Input, Table };
+McasmDotOperand getMcasmDotOperand(const LoadInst &L);
 bool useMcasmF32Compute(const Function &F);
 bool useMcasmSingleF32();
 SDValue tryMcasmCompute(SDNode *Root, SelectionDAG &DAG);

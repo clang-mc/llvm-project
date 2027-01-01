@@ -23,6 +23,7 @@
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/ValueTracking.h"
+#include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/MDBuilder.h"
@@ -741,20 +742,29 @@ bool Expression::guardReduction() {
   return true;
 }
 
-class McasmPrepareF32Pass final : public FunctionPass {
+class McasmPrepareComputePass final : public FunctionPass {
   CodeGenOptLevel OptLevel;
 
 public:
   static char ID;
-  explicit McasmPrepareF32Pass(CodeGenOptLevel Level)
+  explicit McasmPrepareComputePass(CodeGenOptLevel Level)
       : FunctionPass(ID), OptLevel(Level) {}
   StringRef getPassName() const override {
-    return "Mcasm guard local finite f32 expressions";
+    return "Mcasm legalize compute operands";
+  }
+  void getAnalysisUsage(AnalysisUsage &AU) const override {
+    if (useMcasmConstMatrix() && OptLevel >= CodeGenOptLevel::Default)
+      AU.addRequired<ScalarEvolutionWrapperPass>();
   }
   bool runOnFunction(Function &F) override {
     if (OptLevel < CodeGenOptLevel::Default || F.hasOptSize() ||
-        !useMcasmF32Compute(F) || skipFunction(F))
+        skipFunction(F))
       return false;
+    bool Changed = useMcasmConstMatrix() &&
+                   lowerMcasmVectorDots(
+                       F, getAnalysis<ScalarEvolutionWrapperPass>().getSE());
+    if (!useMcasmF32Compute(F))
+      return Changed;
     SmallVector<Instruction *, 8> Roots;
     for (BasicBlock &BB : F) {
       if (BB.isEHPad())
@@ -767,15 +777,14 @@ public:
             }))
           Roots.push_back(&I);
     }
-    bool Changed = false;
     for (Instruction *Root : Roots)
       Changed |= Expression(*Root).run();
     return Changed;
   }
 };
-char McasmPrepareF32Pass::ID = 0;
+char McasmPrepareComputePass::ID = 0;
 } // namespace
 
-Pass *llvm::createMcasmPrepareF32Pass(CodeGenOptLevel OptLevel) {
-  return new McasmPrepareF32Pass(OptLevel);
+Pass *llvm::createMcasmPrepareComputePass(CodeGenOptLevel OptLevel) {
+  return new McasmPrepareComputePass(OptLevel);
 }

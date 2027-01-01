@@ -58,6 +58,8 @@ template <> struct MappingTraits<McasmMachineFunctionInfo> {
 class McasmMachineFunctionInfo : public MachineFunctionInfo {
   virtual void anchor();
 
+  SmallVector<const MDNode *, 4> DotTables;
+
   /// ForceFramePointer - True if the function is required to use of frame
   /// pointer for reasons other than it containing dynamic allocation or
   /// that FP eliminatation is turned off. For example, Cygwin main function
@@ -186,6 +188,13 @@ private:
 
 public:
   McasmMachineFunctionInfo() = default;
+  unsigned addDotTable(const MDNode *Info) {
+    DotTables.push_back(Info);
+    return DotTables.size() - 1;
+  }
+  const MDNode *getDotTable(unsigned Index) const {
+    return DotTables[Index];
+  }
   McasmMachineFunctionInfo(const Function &F, const TargetSubtargetInfo *STI) {}
 
   McasmMachineFunctionInfo(const McasmMachineFunctionInfo &) = default;

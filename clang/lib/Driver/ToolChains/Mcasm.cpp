@@ -324,6 +324,12 @@ void mcasm::Linker::ConstructJob(Compilation &C, const JobAction &JA,
                            "internalize,default<O" + Twine(Level) + ">,globaldce"),
         Args.MakeArgString(PublicAPI),
         "-o", OptimizedBC.getFilename()};
+    // default<O2> selects an IR pipeline, but opt constructs its target
+    // machine at level zero unless the codegen level is also specified.
+    OptArgs.push_back(
+        Args.MakeArgString(Twine("-codegen-opt-level=") + Twine(Level)));
+    if (mcasm::hasComputeTarget(Args))
+      OptArgs.push_back("-mcasm-compute-blocks");
     for (const Arg *A : Args.filtered(options::OPT_mllvm)) {
       OptArgs.push_back(Args.MakeArgString(Twine("-") + A->getValue()));
       A->claim();

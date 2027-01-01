@@ -5471,7 +5471,8 @@ void Clang::ConstructJob(Compilation &C, const JobAction &JA,
   CmdArgs.push_back(getBaseInputName(Args, Input));
 
   if (Triple.getArch() == llvm::Triple::mcasm) {
-    if (!IsUsingLTO && tools::mcasm::hasComputeTarget(Args)) {
+    // Pre-link TTI must see the target before full unrolling can erase a reduction.
+    if (tools::mcasm::hasComputeTarget(Args)) {
       CmdArgs.push_back("-mllvm");
       CmdArgs.push_back("-mcasm-compute-blocks");
     }

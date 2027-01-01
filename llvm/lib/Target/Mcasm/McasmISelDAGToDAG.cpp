@@ -19,6 +19,7 @@
 #include "MCTargetDesc/McasmBaseInfo.h"
 #include "Mcasm.h"
 #include "McasmFrameLowering.h"
+#include "McasmMachineFunctionInfo.h"
 #include "McasmISelLowering.h"
 #include "McasmSubtarget.h"
 #include "McasmTargetMachine.h"
@@ -26,6 +27,7 @@
 #include "llvm/CodeGen/SelectionDAGISel.h"
 #include "llvm/CodeGen/SelectionDAGNodes.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/IntrinsicsMcasm.h"
 #include "llvm/PassRegistry.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/Support/Debug.h"
@@ -80,6 +82,7 @@ private:
 class McasmDAGToDAGISelLegacy : public SelectionDAGISelLegacy {
 public:
   static char ID;
+  StringRef getPassName() const override { return PASS_NAME; }
   explicit McasmDAGToDAGISelLegacy(McasmTargetMachine &TM,
                                     CodeGenOptLevel OptLevel)
       : SelectionDAGISelLegacy(
@@ -118,6 +121,27 @@ void McasmDAGToDAGISel::Select(SDNode *N) {
   if (N->isMachineOpcode()) {
     LLVM_DEBUG(dbgs() << "== "; N->dump(CurDAG); dbgs() << '\n');
     N->setNodeId(-1);
+    return;
+  }
+
+  if (N->getOpcode() == ISD::INTRINSIC_VOID &&
+      N->getConstantOperandVal(1) == Intrinsic::mcasm_vset) {
+    ReplaceNode(N, CurDAG->getMachineNode(Mcasm::VSET, dl, MVT::Other,
+                                          N->getOperand(2), N->getOperand(3),
+                                          N->getOperand(0)));
+    return;
+  }
+  if (N->getOpcode() == ISD::INTRINSIC_W_CHAIN &&
+      N->getConstantOperandVal(1) == Intrinsic::mcasm_vdot) {
+    auto *Info =
+        CurDAG->getMachineFunction().getInfo<McasmMachineFunctionInfo>();
+    unsigned Index =
+        Info->addDotTable(cast<MDNodeSDNode>(N->getOperand(3))->getMD());
+    ReplaceNode(N, CurDAG->getMachineNode(
+                       Mcasm::VDOT, dl, MVT::i32, MVT::Other,
+                       {N->getOperand(2),
+                        CurDAG->getTargetConstant(Index, dl, MVT::i32),
+                        N->getOperand(0)}));
     return;
   }
 

@@ -47,6 +47,13 @@
 #include "llvm/Target/TargetLoweringObjectFile.h"
 #include "llvm/Target/TargetOptions.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
+#include "llvm/Analysis/IVDescriptors.h"
+#include "llvm/Analysis/LoopInfo.h"
+#include "llvm/Analysis/ScalarEvolution.h"
+#include "llvm/Transforms/Scalar/EarlyCSE.h"
+#include "llvm/Transforms/Scalar/LICM.h"
+#include "llvm/Transforms/Scalar/SimpleLoopUnswitch.h"
+#include "llvm/Transforms/Scalar/SimplifyCFG.h"
 #include "llvm/CodeGen/BasicTTIImpl.h"
 #include <optional>
 
@@ -62,6 +69,7 @@ class McasmTTIImpl : public BasicTTIImplBase<McasmTTIImpl> {
   const McasmSubtarget *ST;
   const McasmTargetLowering *TLI;
   bool Specialize;
+  bool VectorDots;
   unsigned ArgLimit;
 
   static bool isArgWord(Type *Ty) {
@@ -106,6 +114,9 @@ public:
       : BaseT(TM, F.getDataLayout()), ST(TM->getSubtargetImpl(F)),
         TLI(ST->getTargetLowering()),
         Specialize(specializeMcasmLookups(F, TM->getOptLevel())),
+        VectorDots(useMcasmConstMatrix() &&
+                   TM->getOptLevel() >= CodeGenOptLevel::Default &&
+                   !F.hasOptNone() && !F.hasOptSize()),
         ArgLimit(getArgLimit(F)) {}
 
   // SimplifyCFG may speculate one expensive operation to expose more IR
@@ -117,6 +128,10 @@ public:
                                      TTI::TargetCostKind Kind) const override {
     InstructionCost Cost = BaseT::getInstructionCost(U, Args, Kind);
     const auto *I = dyn_cast<Instruction>(U);
+    if (VectorDots &&
+        (Kind == TTI::TCK_CodeSize || Kind == TTI::TCK_SizeAndLatency))
+      if (auto *II = dyn_cast<IntrinsicInst>(U); II && isMcasmComputeDot(II))
+        return 3;
     if (Kind != TTI::TCK_SizeAndLatency || !I || Cost >= TTI::TCC_Expensive)
       return Cost;
 
@@ -159,16 +174,104 @@ public:
            BaseT::areTypesABICompatible(Caller, Callee, Types);
   }
 
-  // The generic TTI assumes eight vector registers. Mcasm only has
-  // scalar scores, so SLP cannot amortize an expensive scalar operation
-  // by packing independent instances into a vector.
+  // 256 caller-clobbered score slots. Model eight 32-lane input vectors.
+  // Only a reduction consumes them directly. Widening an unrelated group
+  // of stores through SLP would have to scalarize it again.
   unsigned getNumberOfRegisters(unsigned ClassID) const override {
     if (ClassID == getRegisterClassForType(/*Vector=*/true))
-      return 0;
+      return VectorDots ? McasmVectorSlots / McasmVectorLanes : 0;
     return Mcasm::GR32_NOSPRegClass.getNumRegs();
   }
 
-  // Keep packed byte dot products intact until the pre-legalization combine.
+  TypeSize getRegisterBitWidth(TTI::RegisterKind K) const override {
+    if (VectorDots && K == TTI::RGK_FixedWidthVector)
+      return TypeSize::getFixed(32 * McasmVectorLanes);
+    return BaseT::getRegisterBitWidth(K);
+  }
+  unsigned getNumberOfParts(Type *T) const override {
+    if (VectorDots && isa<FixedVectorType>(T) &&
+        T->getScalarType()->isIntegerTy(32))
+      return divideCeil(cast<FixedVectorType>(T)->getNumElements(),
+                        McasmVectorLanes);
+    return BaseT::getNumberOfParts(T);
+  }
+  bool preferInLoopReduction(RecurKind K, Type *T) const override {
+    return VectorDots && K == RecurKind::Add && T->isIntegerTy(32);
+  }
+  unsigned getMaximumVF(unsigned Width, unsigned Opcode) const override {
+    return VectorDots ? 1 : BaseT::getMaximumVF(Width, Opcode);
+  }
+
+  InstructionCost
+  getMulAccReductionCost(bool U, unsigned Op, Type *Dst, VectorType *Ty,
+                         TTI::TargetCostKind Kind) const override {
+    if (VectorDots && Op == Instruction::Add && Dst->isIntegerTy(32) &&
+        isa<FixedVectorType>(Ty) && Ty->getElementType() == Dst)
+      return 3 * getNumberOfParts(Ty);
+    return BaseT::getMulAccReductionCost(U, Op, Dst, Ty, Kind);
+  }
+
+  InstructionCost
+  getMemoryOpCost(unsigned Op, Type *T, Align A, unsigned AS,
+                  TTI::TargetCostKind Kind,
+                  TTI::OperandValueInfo Info = {TTI::OK_AnyValue, TTI::OP_None},
+                  const Instruction *I = nullptr) const override {
+    if (VectorDots && T->isVectorTy() && I) {
+      auto *Load = dyn_cast<LoadInst>(I);
+      auto *VT = dyn_cast<FixedVectorType>(T);
+      if (!Load || !VT || AS || !Load->isSimple() || A < Align(4) ||
+          !VT->getElementType()->isIntegerTy(32) ||
+          VT->getNumElements() < McasmMinDotWidth)
+        return Kind == TTI::TCK_RecipThroughput
+                   ? InstructionCost::getInvalid()
+                   : BaseT::getMemoryOpCost(Op, T, A, AS, Kind, Info, I);
+      // A table load folds into the provider. Its partner still has to
+      // stage every lane. No general SIMD load/store instruction exists.
+      switch (getMcasmDotOperand(*Load)) {
+      case McasmDotOperand::Table:
+        return 0;
+      case McasmDotOperand::Input:
+        return VT->getNumElements();
+      case McasmDotOperand::None:
+        break;
+      }
+      if (Kind == TTI::TCK_RecipThroughput)
+        return InstructionCost::getInvalid();
+    }
+    return BaseT::getMemoryOpCost(Op, T, A, AS, Kind, Info, I);
+  }
+
+  void getUnrollingPreferences(Loop *L, ScalarEvolution &SE,
+                               TTI::UnrollingPreferences &UP,
+                               OptimizationRemarkEmitter *ORE) const override {
+    BaseT::getUnrollingPreferences(L, SE, UP, ORE);
+    if (!VectorDots || !L->isInnermost())
+      return;
+    for (auto *BB : L->blocks())
+      for (const Instruction &I : *BB) {
+        // Give LoopVectorize the first chance at constant multiply-adds.
+        // Full unrolling before LV would leave only disjoint scalar ops.
+        if (auto *Load = dyn_cast<LoadInst>(&I);
+            Load && Load->getType()->isIntegerTy(32) &&
+            getMcasmDotOperand(*Load) == McasmDotOperand::Table) {
+          unsigned Count = SE.getSmallConstantTripCount(L);
+          if (Count && Count % McasmMinDotWidth == 0)
+            UP.FullUnrollMaxCount = McasmMinDotWidth - 1;
+          return;
+        }
+        // Once vectorized, a complete bank of inputs can be hoisted and
+        // shared. Budget for the staged lanes plus control and reduction.
+        if (auto *II = dyn_cast<IntrinsicInst>(&I);
+            II && isMcasmComputeDot(II)) {
+          constexpr unsigned Groups = McasmVectorSlots / McasmVectorLanes;
+          UP.Threshold =
+              std::max(UP.Threshold, Groups * (McasmVectorLanes + 12));
+          return;
+        }
+      }
+  }
+
+  // Keep dot products intact until their target-specific legalization.
   bool shouldExpandReduction(const IntrinsicInst *II) const override {
     return !isMcasmComputeDot(II) && BaseT::shouldExpandReduction(II);
   }
@@ -448,7 +551,7 @@ public:
 
   bool addPreISel() override {
     // Finish IR changes before the generic stack protector and verifier.
-    addPass(createMcasmPrepareF32Pass(getOptLevel()));
+    addPass(createMcasmPrepareComputePass(getOptLevel()));
     if (getOptLevel() != CodeGenOptLevel::None)
       addPass(new McasmPrepareReturns());
     return false;
@@ -730,6 +833,20 @@ struct McasmPromoteByVal : PassInfoMixin<McasmPromoteByVal> {
 } // namespace
 
 void McasmTargetMachine::registerPassBuilderCallbacks(PassBuilder &PB) {
+  PB.registerVectorizerEndEPCallback([](FunctionPassManager &PM,
+                                        OptimizationLevel Level) {
+    if (!useMcasmConstMatrix() ||
+        (Level != OptimizationLevel::O2 && Level != OptimizationLevel::O3))
+      return;
+    PM.addPass(createFunctionToLoopPassAdaptor(
+        SimpleLoopUnswitchPass(/*NonTrivial=*/true), /*UseMemorySSA=*/true));
+    PM.addPass(SimplifyCFGPass());
+    // Reuse identical vector loads across unrolled iterations only when
+    // MemorySSA proves that the intervening stores do not clobber them.
+    PM.addPass(EarlyCSEPass(/*UseMemorySSA=*/true));
+    PM.addPass(createFunctionToLoopPassAdaptor(LICMPass(LICMOptions()),
+                                               /*UseMemorySSA=*/true));
+  });
   PB.registerCGSCCOptimizerLateEPCallback(
       [](CGSCCPassManager &PM, OptimizationLevel Level) {
         if (PromoteByVal && (Level == OptimizationLevel::O2 ||

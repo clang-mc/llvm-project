@@ -2,6 +2,8 @@
 // RUN: %clang --target=mcasm -O2 -flto %s -Xclang-mc --mc-version=26.3 -### 2>&1 | FileCheck %s --check-prefix=LTO-BLOCKS
 // RUN: %clang --target=mcasm -O2 -S %s -Xclang-mc --mc-version -Xclang-mc 1.21.4 -### 2>&1 | FileCheck %s --check-prefix=OLD-MC --implicit-check-not=unused-command-line-argument
 // BLOCKS: "-mllvm" "-mcasm-compute-blocks"
+// LTO-BLOCKS: "-mllvm" "-mcasm-compute-blocks"
+// LTO-BLOCKS: "-codegen-opt-level=2" "-mcasm-compute-blocks"
 // LTO-BLOCKS: "-x" "ir"
 // LTO-BLOCKS-SAME: "-mllvm" "-mcasm-compute-blocks"
 // LTO-BLOCKS: "--mc-version" "26.3"
